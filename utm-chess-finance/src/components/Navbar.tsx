@@ -4,6 +4,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { UserProfile } from '@/lib/supabase';
 import ModalShell from './ui/ModalShell';
+import PwaInstallButton from './PwaInstallButton';
 import {
   Menu,
   X,
@@ -29,7 +30,6 @@ import {
   FileText,
   ShieldCheck,
   Globe,
-  Download,
 } from 'lucide-react';
 
 export type NavTab = 'activities' | 'equipment' | 'claims' | 'profile' | 'ledger' | 'members' | 'logs';
@@ -104,32 +104,8 @@ export default function Navbar({
   const [pinError, setPinError] = useState<string | null>(null);
   const [returningHome, setReturningHome] = useState(false);
   const [accountMenuOpen, setAccountMenuOpen] = useState(false);
-  const [installPromptEvent, setInstallPromptEvent] = useState<{
-    prompt: () => Promise<void>;
-    userChoice: Promise<{ outcome: string }>;
-  } | null>(null);
-  const [isStandalone, setIsStandalone] = useState(false);
 
   const accountMenuRef = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    if (typeof window === 'undefined') return;
-    if (window.matchMedia?.('(display-mode: standalone)').matches) {
-      setIsStandalone(true);
-      return;
-    }
-    const handler = (e: Event) => {
-      e.preventDefault();
-      setInstallPromptEvent(
-        e as unknown as {
-          prompt: () => Promise<void>;
-          userChoice: Promise<{ outcome: string }>;
-        }
-      );
-    };
-    window.addEventListener('beforeinstallprompt', handler);
-    return () => window.removeEventListener('beforeinstallprompt', handler);
-  }, []);
 
   useEffect(() => {
     if (!accountMenuOpen) return;
@@ -191,19 +167,6 @@ export default function Navbar({
       document.documentElement.style.overflow = prevHtmlOverflow;
     };
   }, [drawerOpen]);
-
-  const handleInstallPwa = async () => {
-    if (!installPromptEvent) return;
-    try {
-      await installPromptEvent.prompt();
-      const choice = await installPromptEvent.userChoice;
-      if (choice?.outcome === 'accepted') {
-        setInstallPromptEvent(null);
-      }
-    } catch {
-      /* ignore prompt dismissal */
-    }
-  };
 
   const handleNav = (tab: NavTab) => {
     if (tab === 'activities' && activeTab !== 'activities') {
@@ -800,19 +763,12 @@ export default function Navbar({
                     </div>
                   )}
 
-                  {installPromptEvent && !isStandalone && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setDrawerOpen(false);
-                        void handleInstallPwa();
-                      }}
-                      className="w-full py-2.5 px-3 rounded-xl bg-emerald-600/15 text-emerald-600 dark:text-emerald-400 hover:bg-emerald-600/25 border border-emerald-500/30 cursor-pointer flex items-center justify-center gap-1.5 font-bold"
-                    >
-                      <Download className="w-3.5 h-3.5 shrink-0" />
-                      <span>Install App</span>
-                    </button>
-                  )}
+                  <PwaInstallButton
+                    variant="drawer"
+                    clubName={clubName}
+                    darkMode={darkMode}
+                    onBeforeOpen={() => setDrawerOpen(false)}
+                  />
                 </div>
               </div>
 

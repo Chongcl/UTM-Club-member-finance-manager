@@ -5,6 +5,7 @@ import Link from 'next/link';
 import NetworkStatusBanner from './NetworkStatusBanner';
 import ThemeBackgroundLayer from './ThemeBackgroundLayer';
 import ModalShell from './ui/ModalShell';
+import PwaInstallButton from './PwaInstallButton';
 import {
   supabase,
   isSupabaseConfigured,
@@ -1978,6 +1979,7 @@ export default function PublicLandingPage({
           )}
 
           <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+            {!isPreview && <PwaInstallButton variant="pill" clubName={clubName} />}
             <button
               type="button"
               onClick={() => openAuth('signup')}
