@@ -400,6 +400,7 @@ export interface EquipmentLoan {
   borrow_date: string;
   return_date: string;
   status: 'Borrowed' | 'Returned' | 'Overdue';
+  return_pending?: boolean;
   returned_at: string | null;
   approval_status?: 'Pending' | 'Approved' | 'Rejected' | 'Cancelled' | null;
   approved_by?: string | null;

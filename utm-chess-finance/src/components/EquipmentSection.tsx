@@ -8,6 +8,13 @@ import { emitClubNotification } from '@/lib/notifications';
 import RecordHistoryModal, { HistoryModalTarget } from './RecordHistoryModal';
 import ModalShell from './ui/ModalShell';
 import {
+  APPROVAL_REQ_TAG,
+  stripEquipmentTags,
+  isReturnPending,
+  effectiveAvailableToday,
+  updateLoanWithFallback,
+  markLoanReturnPending,
+  markLoanReturnedVerified,
   localDateStr,
   addDaysStr,
   approvalOf,
@@ -45,6 +52,8 @@ import {
   Zap,
   Ban,
   History,
+  Minus,
+  Plus,
 } from 'lucide-react';
 import type { MemberLookupHint } from '@/lib/memberLookup';
 
@@ -58,7 +67,15 @@ interface EquipmentSectionProps {
   onOpenMemberProfile?: (hint: MemberLookupHint) => void;
 }
 
-type LoanView = 'Pending' | 'Rejected' | 'Cancelled' | 'Reserved' | 'Borrowed' | 'Late' | 'Returned';
+type LoanView =
+  | 'Pending'
+  | 'ReturnPending'
+  | 'Rejected'
+  | 'Cancelled'
+  | 'Reserved'
+  | 'Borrowed'
+  | 'Late'
+  | 'Returned';
 
 function diffDaysBetween(startStr: string, endStr: string): number {
   const s = new Date(`${startStr}T00:00:00`).getTime();
@@ -105,10 +122,12 @@ export default function EquipmentSection({
   const [itemName, setItemName] = useState('');
   const [category, setCategory] = useState('Sports / Chess Sets');
   const [totalQty, setTotalQty] = useState('10');
+  const [availableQty, setAvailableQty] = useState('10');
   const [location, setLocation] = useState('Club Storage Room');
   const [notes, setNotes] = useState('');
   const [requiresApproval, setRequiresApproval] = useState(false);
   const [savingItem, setSavingItem] = useState(false);
+  const [adjustingItemId, setAdjustingItemId] = useState<string | null>(null);
   const [itemError, setItemError] = useState<string | null>(null);
 
   // ---- Borrow / reserve ----
@@ -142,6 +161,7 @@ export default function EquipmentSection({
     if (a === 'Pending') return 'Pending';
     if (a === 'Rejected') return 'Rejected';
     if (a === 'Cancelled') return 'Cancelled';
+    if (isReturnPending(loan)) return 'ReturnPending';
     if (loan.borrow_date > todayStr) return 'Reserved';
     if (loan.status === 'Overdue' || (loan.return_date && loan.return_date < todayStr)) return 'Late';
     return 'Borrowed';
@@ -154,6 +174,7 @@ export default function EquipmentSection({
       const heldDays = Math.max(1, diffDaysBetween(loan.borrow_date, endDay) + 1);
       return { heldLabel: `${heldDays}d total`, dueLabel: `Returned ${endDay}`, isLate: false };
     }
+    if (v === 'ReturnPending') return { heldLabel: 'Return submitted', dueLabel: 'Awaiting admin verify', isLate: false };
     if (v === 'Pending') return { heldLabel: 'Awaiting approval', dueLabel: `Wants ${loan.borrow_date}`, isLate: false };
     if (v === 'Rejected') return { heldLabel: 'Not approved', dueLabel: '—', isLate: false };
     if (v === 'Cancelled') return { heldLabel: 'Cancelled', dueLabel: '—', isLate: false };
@@ -170,13 +191,16 @@ export default function EquipmentSection({
 
   const baseLoans = isAdmin ? loans : loans.filter((l) => l.user_id === profile.id);
   const pendingCount = baseLoans.filter((l) => getLoanView(l) === 'Pending').length;
+  const returnPendingCount = baseLoans.filter((l) => getLoanView(l) === 'ReturnPending').length;
   const overdueLoansCount = baseLoans.filter((l) => getLoanView(l) === 'Late').length;
-  const activeLoansCount = baseLoans.filter((l) => ['Borrowed', 'Late', 'Reserved'].includes(getLoanView(l))).length;
+  const activeLoansCount = baseLoans.filter((l) =>
+    ['Borrowed', 'Late', 'Reserved', 'ReturnPending'].includes(getLoanView(l))
+  ).length;
 
   const filteredLoans = baseLoans.filter((loan) => {
     const v = getLoanView(loan);
-    if (loanFilter === 'PENDING' && v !== 'Pending') return false;
-    if (loanFilter === 'ACTIVE' && !['Borrowed', 'Late', 'Reserved', 'Pending'].includes(v)) return false;
+    if (loanFilter === 'PENDING' && v !== 'Pending' && v !== 'ReturnPending') return false;
+    if (loanFilter === 'ACTIVE' && !['Borrowed', 'Late', 'Reserved', 'Pending', 'ReturnPending'].includes(v)) return false;
     if (loanFilter === 'OVERDUE' && v !== 'Late') return false;
     if (loanFilter === 'CLOSED' && !['Returned', 'Rejected', 'Cancelled'].includes(v)) return false;
     if (searchQuery.trim()) {
@@ -198,6 +222,7 @@ export default function EquipmentSection({
     setItemName('');
     setCategory('Sports / Chess Sets');
     setTotalQty('10');
+    setAvailableQty('10');
     setLocation('Club Storage Room');
     setNotes('');
     setRequiresApproval(false);
@@ -211,8 +236,9 @@ export default function EquipmentSection({
     setItemName(item.item_name || '');
     setCategory(item.category || 'General');
     setTotalQty(String(item.total_quantity ?? 1));
+    setAvailableQty(String(effectiveAvailableToday(item, loans, todayStr)));
     setLocation(item.location || 'Club Storage Room');
-    setNotes(item.notes || '');
+    setNotes(stripEquipmentTags(item.notes));
     setRequiresApproval(Boolean(item.requires_approval));
     setItemError(null);
     setShowItemModal(true);
@@ -222,18 +248,27 @@ export default function EquipmentSection({
     e.preventDefault();
     if (!isAdmin) return;
     setItemError(null);
-    const qty = Math.max(1, parseInt(totalQty) || 1);
+    const qty = Math.max(1, parseInt(totalQty, 10) || 1);
+    const parsedAvail = parseInt(availableQty, 10);
+    const nextAvail = Math.max(
+      0,
+      Math.min(qty, Number.isFinite(parsedAvail) ? parsedAvail : qty)
+    );
     setSavingItem(true);
 
     try {
-      const inUseNow = editingItem ? unitsInUseOnDay(loans, editingItem.id, todayStr, todayStr) : 0;
+      const cleanNotes = stripEquipmentTags(notes);
+      const fallbackNotes = requiresApproval
+        ? `${cleanNotes} ${APPROVAL_REQ_TAG}`.trim()
+        : cleanNotes;
+
       const base = {
         item_name: itemName.trim(),
         category: category.trim() || 'General',
         total_quantity: qty,
-        available_quantity: Math.max(0, qty - inUseNow),
+        available_quantity: nextAvail,
         location: location.trim() || 'Club Storage Room',
-        notes: notes.trim(),
+        notes: cleanNotes,
       };
 
       const write = async (payload: Record<string, unknown>) =>
@@ -242,10 +277,8 @@ export default function EquipmentSection({
           : supabase.from('equipment_items').insert(payload);
 
       let { error } = await write({ ...base, requires_approval: requiresApproval });
-      let approvalSaved = true;
       if (error) {
-        approvalSaved = false;
-        ({ error } = await write(base));
+        ({ error } = await write({ ...base, notes: fallbackNotes }));
         if (error) {
           ({ error } = await write({
             item_name: base.item_name,
@@ -253,12 +286,13 @@ export default function EquipmentSection({
             total_quantity: base.total_quantity,
             available_quantity: base.available_quantity,
             location: base.location,
+            remarks: fallbackNotes,
           }));
           if (error) {
             ({ error } = await write({
               item_name: base.item_name,
               total_quantity: base.total_quantity,
-              remarks: base.notes,
+              remarks: fallbackNotes,
             }));
             if (error) throw error;
           }
@@ -270,6 +304,7 @@ export default function EquipmentSection({
           { field: 'Item Name', before: editingItem.item_name, after: base.item_name },
           { field: 'Category', before: editingItem.category, after: base.category },
           { field: 'Total Quantity', before: editingItem.total_quantity, after: base.total_quantity },
+          { field: 'Available Now', before: editingItem.available_quantity, after: nextAvail },
           { field: 'Location', before: editingItem.location, after: base.location },
           { field: 'Remarks', before: editingItem.notes, after: base.notes },
           { field: 'Requires Approval', before: Boolean(editingItem.requires_approval), after: requiresApproval },
@@ -295,11 +330,7 @@ export default function EquipmentSection({
 
       setShowItemModal(false);
       setEditingItem(null);
-      if (!approvalSaved && requiresApproval) {
-        onRefresh(`Saved "${base.item_name}", but the approval setting needs the SQL migration to take effect.`);
-      } else {
-        onRefresh(editingItem ? `Updated "${base.item_name}"!` : `Added "${base.item_name}"!`);
-      }
+      onRefresh(editingItem ? `Updated "${base.item_name}"!` : `Added "${base.item_name}"!`);
     } catch (err: unknown) {
       const msg =
         err instanceof Error
@@ -310,6 +341,34 @@ export default function EquipmentSection({
       setItemError(msg);
     } finally {
       setSavingItem(false);
+    }
+  };
+
+  const handleQuickAdjustAvailable = async (item: EquipmentItem, delta: number) => {
+    if (!isAdmin || adjustingItemId) return;
+    const currentAvail = effectiveAvailableToday(item, loans, todayStr);
+    const total = Math.max(0, Number(item.total_quantity || 0));
+    const nextAvail = Math.max(0, Math.min(total, currentAvail + delta));
+    if (nextAvail === currentAvail) return;
+    setAdjustingItemId(item.id);
+    try {
+      const { error } = await supabase
+        .from('equipment_items')
+        .update({ available_quantity: nextAvail })
+        .eq('id', item.id);
+      if (error) {
+        onRefresh(`Could not update availability: ${error.message}`);
+        return;
+      }
+      void logActivity(
+        profile,
+        'Equipment',
+        'Adjusted available stock',
+        `${profile.full_name} updated "${item.item_name}" available units from ${currentAvail} to ${nextAvail} (total ${total})`
+      );
+      onRefresh(`"${item.item_name}" available count set to ${nextAvail} / ${total}.`);
+    } finally {
+      setAdjustingItemId(null);
     }
   };
 
@@ -327,6 +386,7 @@ export default function EquipmentSection({
   };
 
   const openEditLoanModal = (loan: EquipmentLoan) => {
+    if (!isAdmin) return;
     setEditingLoan(loan);
     setEditLoanQty(String(loan.quantity || 1));
     setEditLoanStart(loan.borrow_date || todayStr);
@@ -341,7 +401,7 @@ export default function EquipmentSection({
 
   const handleSaveEditLoan = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!editingLoan) return;
+    if (!editingLoan || !isAdmin) return;
     setEditLoanError(null);
     const nextQty = Math.max(1, parseInt(editLoanQty, 10) || 1);
     const start = editLoanStart || todayStr;
@@ -409,25 +469,27 @@ export default function EquipmentSection({
         return;
       }
 
+      const cleanEditPurpose = stripEquipmentTags(editLoanPurpose);
       const patchedLoans = loansWithout(editingLoan.id, {
         quantity: nextQty,
         borrow_date: start,
         return_date: end,
-        purpose: editLoanPurpose.trim(),
+        purpose: cleanEditPurpose,
         status: editLoanStatus,
+        return_pending: editLoanStatus === 'Returned' ? false : editingLoan.return_pending,
         approval_status: editLoanApproval,
         borrower_name: editLoanBorrowerName.trim() || editingLoan.borrower_name,
         phone_number: editLoanBorrowerPhone.trim() || editingLoan.phone_number,
         returned_at: returnedAt,
       });
       const item = items.find((i) => i.id === editingLoan.item_id);
-      if (item) await syncAvailabilityToday(item, patchedLoans);
+      if (item) await syncAvailabilityToday(item, patchedLoans, loans);
 
       const changes = computeFieldChanges([
         { field: 'Quantity', before: editingLoan.quantity, after: nextQty },
         { field: 'Start Date', before: editingLoan.borrow_date, after: start },
         { field: 'Return Due', before: editingLoan.return_date, after: end },
-        { field: 'Purpose', before: editingLoan.purpose, after: editLoanPurpose.trim() },
+        { field: 'Purpose', before: editingLoan.purpose, after: cleanEditPurpose },
         { field: 'Loan Status', before: editingLoan.status, after: editLoanStatus },
         { field: 'Approval Status', before: approvalOf(editingLoan), after: editLoanApproval },
         { field: 'Borrower Name', before: editingLoan.borrower_name, after: editLoanBorrowerName.trim() || editingLoan.borrower_name },
@@ -450,6 +512,7 @@ export default function EquipmentSection({
   };
 
   const handleSoftDeleteLoan = async (loan: EquipmentLoan) => {
+    if (!isAdmin) return;
     await softDeleteRecord({
       actor: profile,
       category: 'Equipment',
@@ -462,7 +525,8 @@ export default function EquipmentSection({
     if (item) {
       await syncAvailabilityToday(
         item,
-        loans.filter((l) => l.id !== loan.id)
+        loans.filter((l) => l.id !== loan.id),
+        loans
       );
     }
     onRefresh(`Removed borrowing record from web view (record kept in Supabase).`);
@@ -522,24 +586,50 @@ export default function EquipmentSection({
     loans.map((l) => (l.id === loanId ? { ...l, ...patch } : l));
 
   const handleReturnLoan = async (loan: EquipmentLoan) => {
-    const nowIso = new Date().toISOString();
-    const { error } = await supabase
-      .from('equipment_loans')
-      .update({ status: 'Returned', returned_at: nowIso })
-      .eq('id', loan.id);
-    if (error) {
-      const { error: fbErr } = await supabase
-        .from('equipment_loans')
-        .update({ status: 'Returned' })
-        .eq('id', loan.id);
-      if (fbErr) {
-        onRefresh(`Could not mark returned: ${fbErr.message}`);
+    if (isAdmin) {
+      const item = items.find((i) => i.id === loan.item_id);
+      const res = await markLoanReturnedVerified(item, loan, loans, profile);
+      if (!res.ok) {
+        onRefresh(`Could not verify return: ${res.error}`);
         return;
       }
+      if (loan.user_id && loan.user_id !== profile.id) {
+        void emitClubNotification({
+          targetUserId: loan.user_id,
+          type: 'equipment',
+          title: `Equipment Return Verified: ${loan.quantity}x ${loan.item_name}`,
+          body: `An admin verified the return of ${loan.quantity}x ${loan.item_name}. Thank you!`,
+          targetTab: 'equipment',
+          targetId: loan.id,
+          actorName: profile.full_name,
+        });
+      }
+      onRefresh(`Verified return of ${loan.quantity}x ${loan.item_name}!`);
+      return;
     }
-    const item = items.find((i) => i.id === loan.item_id);
-    if (item) {
-      await syncAvailabilityToday(item, loansWithout(loan.id, { status: 'Returned', returned_at: nowIso }));
+
+    const res = await markLoanReturnPending(loan, profile);
+    if (!res.ok) {
+      onRefresh(`Could not request return: ${res.error}`);
+      return;
+    }
+    onRefresh(
+      `Return request submitted for ${loan.quantity}x ${loan.item_name} — waiting for admin verification.`
+    );
+  };
+
+  const handleRejectReturn = async (loan: EquipmentLoan) => {
+    if (!isAdmin) return;
+    const cleanPurpose = stripEquipmentTags(loan.purpose);
+    const res = await updateLoanWithFallback(loan.id, [
+      { status: 'Borrowed', purpose: cleanPurpose },
+      { status: 'Borrowed', remarks: cleanPurpose },
+      { purpose: cleanPurpose },
+      { remarks: cleanPurpose },
+    ]);
+    if (!res.ok) {
+      onRefresh(`Could not update return status: ${res.error}`);
+      return;
     }
     void recordEditHistory({
       actor: profile,
@@ -548,41 +638,69 @@ export default function EquipmentSection({
       recordId: loan.id,
       recordTitle: `${loan.item_name} — ${loan.borrower_name}`,
       changes: computeFieldChanges([
-        { field: 'Loan Status', before: loan.status, after: 'Returned' },
+        { field: 'Return Verification', before: 'Return Pending', after: 'Not Returned Yet' },
       ]),
     });
-    onRefresh(`Returned ${loan.quantity}x ${loan.item_name}!`);
+    if (loan.user_id) {
+      void emitClubNotification({
+        targetUserId: loan.user_id,
+        type: 'equipment',
+        title: `Return Not Verified: ${loan.quantity}x ${loan.item_name}`,
+        body: `Admin has not received ${loan.quantity}x ${loan.item_name} yet. Please return the equipment directly to an admin.`,
+        targetTab: 'equipment',
+        targetId: loan.id,
+        actorName: profile.full_name,
+      });
+    }
+    onRefresh(`Marked "${loan.item_name}" as not returned yet.`);
   };
 
   const handleDecideRequest = async (loan: EquipmentLoan, decision: 'Approved' | 'Rejected') => {
-    const { error } = await supabase
-      .from('equipment_loans')
-      .update({
-        approval_status: decision,
-        status: decision === 'Approved' ? 'Borrowed' : 'Returned',
-        approved_by: `${profile.full_name} (${profile.matric_no})`,
-        approved_at: new Date().toISOString(),
-      })
-      .eq('id', loan.id);
-    if (error) {
-      const { error: fbErr } = await supabase
-        .from('equipment_loans')
-        .update({ status: decision === 'Approved' ? 'Borrowed' : 'Returned' })
-        .eq('id', loan.id);
-      if (fbErr) {
-        onRefresh(`Could not update request: ${fbErr.message}`);
+    if (!isAdmin) return;
+    const item = items.find((i) => i.id === loan.item_id);
+    if (decision === 'Approved' && item) {
+      const avail = availableForRange(item, loans, loan.borrow_date, loan.return_date, todayStr);
+      if (avail < loan.quantity) {
+        onRefresh(
+          `Cannot approve: only ${avail} unit(s) of "${loan.item_name}" are free for ${loan.borrow_date} → ${loan.return_date}.`
+        );
         return;
       }
     }
-    const item = items.find((i) => i.id === loan.item_id);
+
+    const cleanPurpose = stripEquipmentTags(loan.purpose);
+    const nextStatus = decision === 'Approved' ? 'Borrowed' : 'Returned';
+    const nowIso = new Date().toISOString();
+
+    const res = await updateLoanWithFallback(loan.id, [
+      {
+        approval_status: decision,
+        status: nextStatus,
+        purpose: cleanPurpose,
+        approved_by: `${profile.full_name} (${profile.matric_no})`,
+        approved_at: nowIso,
+      },
+      {
+        status: nextStatus,
+        purpose: cleanPurpose,
+      },
+      {
+        status: nextStatus,
+        remarks: cleanPurpose,
+      },
+    ]);
+    if (!res.ok) {
+      onRefresh(`Could not update request: ${res.error}`);
+      return;
+    }
+
     if (item) {
-      await syncAvailabilityToday(
-        item,
-        loansWithout(loan.id, {
-          approval_status: decision,
-          status: decision === 'Approved' ? 'Borrowed' : 'Returned',
-        })
-      );
+      const patched = loansWithout(loan.id, {
+        approval_status: decision,
+        status: nextStatus,
+        purpose: cleanPurpose,
+      });
+      await syncAvailabilityToday(item, patched, loans);
     }
     void recordEditHistory({
       actor: profile,
@@ -592,7 +710,7 @@ export default function EquipmentSection({
       recordTitle: `${loan.item_name} — ${loan.borrower_name}`,
       changes: computeFieldChanges([
         { field: 'Approval Status', before: approvalOf(loan), after: decision },
-        { field: 'Loan Status', before: loan.status, after: decision === 'Approved' ? 'Borrowed' : 'Returned' },
+        { field: 'Loan Status', before: loan.status, after: nextStatus },
       ]),
     });
     if (loan.user_id) {
@@ -617,9 +735,16 @@ export default function EquipmentSection({
   };
 
   const handleCancelBooking = async (loan: EquipmentLoan) => {
-    const { error } = await supabase.from('equipment_loans').update({ approval_status: 'Cancelled', status: 'Returned' }).eq('id', loan.id);
+    const cleanPurpose = stripEquipmentTags(loan.purpose);
+    const { error } = await supabase
+      .from('equipment_loans')
+      .update({ approval_status: 'Cancelled', status: 'Returned', purpose: cleanPurpose })
+      .eq('id', loan.id);
     if (error) {
-      await supabase.from('equipment_loans').update({ status: 'Returned' }).eq('id', loan.id);
+      await supabase
+        .from('equipment_loans')
+        .update({ status: 'Returned', purpose: cleanPurpose })
+        .eq('id', loan.id);
       await softDeleteRecord({
         actor: profile,
         category: 'Equipment',
@@ -642,7 +767,13 @@ export default function EquipmentSection({
       });
     }
     const item = items.find((i) => i.id === loan.item_id);
-    if (item) await syncAvailabilityToday(item, loansWithout(loan.id, { approval_status: 'Cancelled', status: 'Returned' }));
+    if (item) {
+      await syncAvailabilityToday(
+        item,
+        loansWithout(loan.id, { approval_status: 'Cancelled', status: 'Returned', purpose: cleanPurpose }),
+        loans
+      );
+    }
     onRefresh(`Cancelled booking for ${loan.item_name}.`);
   };
 
@@ -667,6 +798,7 @@ export default function EquipmentSection({
   const loanBadge = (v: LoanView) => {
     const map: Record<LoanView, string> = {
       Pending: 'bg-amber-100 text-amber-900',
+      ReturnPending: 'bg-indigo-100 text-indigo-900',
       Rejected: 'bg-rose-100 text-rose-700',
       Cancelled: 'bg-slate-200 text-slate-600',
       Reserved: 'bg-sky-100 text-sky-800',
@@ -733,7 +865,7 @@ export default function EquipmentSection({
           <span className="px-2.5 py-1 rounded-lg bg-slate-100 text-slate-700 font-bold">
             {isAdmin ? `Active Loans: ${activeLoansCount}` : `My Active Loans: ${activeLoansCount}`}
           </span>
-          {isAdmin && pendingCount > 0 && (
+          {isAdmin && (pendingCount > 0 || returnPendingCount > 0) && (
             <button
               type="button"
               onClick={() => {
@@ -743,7 +875,13 @@ export default function EquipmentSection({
               className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-100 text-amber-900 font-extrabold border border-amber-300 cursor-pointer"
             >
               <Clock className="w-3.5 h-3.5" />
-              <span>{pendingCount} Awaiting Approval</span>
+              <span>
+                {pendingCount > 0 && returnPendingCount > 0
+                  ? `${pendingCount} Borrow • ${returnPendingCount} Return Verify`
+                  : returnPendingCount > 0
+                  ? `${returnPendingCount} Return Verify`
+                  : `${pendingCount} Awaiting Approval`}
+              </span>
             </button>
           )}
           {overdueLoansCount > 0 && (
@@ -810,8 +948,7 @@ export default function EquipmentSection({
               </div>
             ) : (
               items.map((item) => {
-                const inUseToday = unitsInUseOnDay(loans, item.id, todayStr, todayStr);
-                const availUnits = Math.max(0, item.total_quantity - inUseToday);
+                const availUnits = effectiveAvailableToday(item, loans, todayStr);
                 const upcoming = loans.filter(
                   (l) =>
                     l.item_id === item.id &&
@@ -909,12 +1046,38 @@ export default function EquipmentSection({
                     </div>
 
                     <div className="pt-2.5 border-t border-slate-100 space-y-2">
-                      <div className="text-xs">
-                        <span className="text-[10px] text-slate-400 block">Free today</span>
-                        <span className="font-extrabold text-emerald-700 text-sm">
-                          {availUnits}{' '}
-                          <span className="text-xs font-normal text-slate-400">/ {item.total_quantity}</span>
-                        </span>
+                      <div className="flex items-center justify-between gap-2 text-xs">
+                        <div>
+                          <span className="text-[10px] text-slate-400 block">Available today</span>
+                          <span className="font-extrabold text-emerald-700 text-sm tabular-nums">
+                            {availUnits}{' '}
+                            <span className="text-xs font-normal text-slate-400">/ {item.total_quantity}</span>
+                          </span>
+                        </div>
+                        {isAdmin && (
+                          <div className="inline-flex items-center gap-1 bg-slate-100 dark:bg-white/10 rounded-lg p-0.5">
+                            <button
+                              type="button"
+                              disabled={adjustingItemId === item.id || availUnits <= 0}
+                              onClick={() => void handleQuickAdjustAvailable(item, -1)}
+                              className="w-6 h-6 rounded-md bg-white dark:bg-slate-800 hover:bg-slate-200 disabled:opacity-40 flex items-center justify-center text-slate-700 dark:text-slate-200 cursor-pointer shadow-2xs"
+                              title="Decrease available units"
+                              aria-label="Decrease available units"
+                            >
+                              <Minus className="w-3 h-3" />
+                            </button>
+                            <button
+                              type="button"
+                              disabled={adjustingItemId === item.id || availUnits >= item.total_quantity}
+                              onClick={() => void handleQuickAdjustAvailable(item, 1)}
+                              className="w-6 h-6 rounded-md bg-white dark:bg-slate-800 hover:bg-slate-200 disabled:opacity-40 flex items-center justify-center text-slate-700 dark:text-slate-200 cursor-pointer shadow-2xs"
+                              title="Increase available units"
+                              aria-label="Increase available units"
+                            >
+                              <Plus className="w-3 h-3" />
+                            </button>
+                          </div>
+                        )}
                       </div>
                       <div className="grid grid-cols-2 gap-2">
                         <button
@@ -1017,7 +1180,15 @@ export default function EquipmentSection({
                       return (
                         <tr
                           key={loan.id}
-                          className={v === 'Late' ? 'bg-rose-50/70 hover:bg-rose-50' : v === 'Pending' ? 'bg-amber-50/50' : 'hover:bg-slate-50/80'}
+                          className={
+                            v === 'Late'
+                              ? 'bg-rose-50/70 hover:bg-rose-50'
+                              : v === 'ReturnPending'
+                              ? 'bg-indigo-50/60 hover:bg-indigo-50'
+                              : v === 'Pending'
+                              ? 'bg-amber-50/50'
+                              : 'hover:bg-slate-50/80'
+                          }
                         >
                           <td className="py-2.5 px-4 font-bold text-slate-900">
                             {loan.item_name} <span className="text-emerald-700 font-extrabold">x{loan.quantity}</span>
@@ -1068,7 +1239,11 @@ export default function EquipmentSection({
                           <td className="py-2.5 px-4">
                             <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full font-bold text-[11px] ${loanBadge(v)}`}>
                               {v === 'Returned' ? <CheckCircle2 className="w-3 h-3" /> : v === 'Late' ? <AlertTriangle className="w-3 h-3" /> : v === 'Rejected' || v === 'Cancelled' ? <Ban className="w-3 h-3" /> : <Clock className="w-3 h-3" />}
-                              {v === 'Pending' ? 'Awaiting Approval' : v}
+                              {v === 'Pending'
+                                ? 'Awaiting Approval'
+                                : v === 'ReturnPending'
+                                ? 'Return Pending Verify'
+                                : v}
                             </span>
                           </td>
 
@@ -1092,7 +1267,26 @@ export default function EquipmentSection({
                                   </button>
                                 </>
                               )}
-                              {isAdmin && waPhone && (v === 'Borrowed' || v === 'Late' || v === 'Pending' || v === 'Reserved') && (
+                              {isAdmin && v === 'ReturnPending' && (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleReturnLoan(loan)}
+                                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-[11px] cursor-pointer"
+                                  >
+                                    <CheckCircle2 className="w-3 h-3" />
+                                    <span>Verify Return</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleRejectReturn(loan)}
+                                    className="px-2.5 py-1 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 font-bold text-[11px] cursor-pointer"
+                                  >
+                                    Not Returned
+                                  </button>
+                                </>
+                              )}
+                              {isAdmin && waPhone && (v === 'Borrowed' || v === 'Late' || v === 'Pending' || v === 'Reserved' || v === 'ReturnPending') && (
                                 <a
                                   href={`https://wa.me/${waPhone}`}
                                   target="_blank"
@@ -1118,11 +1312,20 @@ export default function EquipmentSection({
                                 <button
                                   type="button"
                                   onClick={() => handleReturnLoan(loan)}
-                                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-white font-bold text-[11px] cursor-pointer"
+                                  className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-white font-bold text-[11px] cursor-pointer ${
+                                    isAdmin
+                                      ? 'bg-slate-900 hover:bg-slate-800'
+                                      : 'bg-indigo-600 hover:bg-indigo-500'
+                                  }`}
                                 >
                                   <RotateCcw className="w-3 h-3" />
-                                  <span>Return</span>
+                                  <span>{isAdmin ? 'Mark Returned' : 'Request Return'}</span>
                                 </button>
+                              )}
+                              {!isAdmin && v === 'ReturnPending' && (
+                                <span className="px-2 py-1 rounded-lg bg-indigo-50 text-indigo-800 border border-indigo-200 font-bold text-[10px]">
+                                  Waiting Admin Verify
+                                </span>
                               )}
                               <button
                                 type="button"
@@ -1138,7 +1341,7 @@ export default function EquipmentSection({
                               >
                                 <History className="w-3.5 h-3.5" />
                               </button>
-                              {(isAdmin || isMine) && (
+                              {isAdmin && (
                                 <>
                                   <button
                                     type="button"
@@ -1399,7 +1602,7 @@ export default function EquipmentSection({
               {borrowTarget.requires_approval && (
                 <div className="p-2.5 rounded-xl bg-indigo-50 border border-indigo-200 text-indigo-900 font-semibold flex items-start gap-1.5">
                   <ShieldCheck className="w-4 h-4 shrink-0" />
-                  <span>This item needs admin approval. Your request holds the stock while you wait; pick it up once approved.</span>
+                  <span>This item needs admin approval. Your request waits for an admin to approve before pickup.</span>
                 </div>
               )}
               {borrowTarget.notes && (
@@ -1598,19 +1801,41 @@ export default function EquipmentSection({
                   required
                 />
               </div>
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
                 <div>
                   <label className="block font-bold text-emerald-900 mb-1">Total Quantity *</label>
                   <input
                     type="number"
                     min="1"
                     value={totalQty}
-                    onChange={(e) => setTotalQty(e.target.value)}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setTotalQty(val);
+                      if (!editingItem) {
+                        setAvailableQty(val);
+                      } else {
+                        const maxTotal = Math.max(1, parseInt(val, 10) || 1);
+                        const curAvail = Math.max(0, parseInt(availableQty, 10) || 0);
+                        if (curAvail > maxTotal) setAvailableQty(String(maxTotal));
+                      }
+                    }}
                     className="w-full rounded-xl border border-emerald-300 px-3 py-2 text-sm font-bold"
                     required
                   />
                 </div>
                 <div>
+                  <label className="block font-bold text-emerald-900 mb-1">Available Now *</label>
+                  <input
+                    type="number"
+                    min="0"
+                    max={Math.max(1, parseInt(totalQty, 10) || 1)}
+                    value={availableQty}
+                    onChange={(e) => setAvailableQty(e.target.value)}
+                    className="w-full rounded-xl border border-emerald-300 px-3 py-2 text-sm font-bold"
+                    required
+                  />
+                </div>
+                <div className="col-span-2 sm:col-span-1">
                   <label className="block font-bold text-emerald-900 mb-1">Category</label>
                   <input
                     type="text"

@@ -3,12 +3,14 @@
 import React, { useEffect, useRef, useState, useCallback } from 'react';
 import { supabase, Budget, UserProfile, EventRsvp, ActivityFeePayment, PublicGuestRegistration, EquipmentItem, EquipmentLoan, logActivity } from '@/lib/supabase';
 import {
+  isReturnPending,
+  markLoanReturnPending,
+  markLoanReturnedVerified,
   localDateStr,
   addDaysStr,
   approvalOf,
   availableForRange,
   submitLoanRequest,
-  syncAvailabilityToday,
 } from '@/lib/equipment';
 import { X, Camera, CheckCircle2, AlertTriangle, Upload, QrCode, ShieldCheck, XCircle, Package, RotateCcw, ArrowUpRight, Loader2, MapPin } from 'lucide-react';
 import ModalShell from './ui/ModalShell';
@@ -387,37 +389,29 @@ export default function QrScannerModal({
     setEqBusy(true);
     setEqError(null);
     try {
-      const nowIso = new Date().toISOString();
-      const { error } = await supabase
-        .from('equipment_loans')
-        .update({ status: 'Returned', returned_at: nowIso })
-        .eq('id', loan.id);
-      if (error) {
-        const { error: fbErr } = await supabase
-          .from('equipment_loans')
-          .update({ status: 'Returned' })
-          .eq('id', loan.id);
-        if (fbErr) {
-          setEqError(fbErr.message || 'Could not mark equipment returned.');
+      if (isAdmin) {
+        const res = await markLoanReturnedVerified(eqScan.item, loan, equipmentLoans, profile);
+        if (!res.ok) {
+          setEqError(res.error || 'Could not verify equipment return.');
           return;
         }
+        const msg = `Verified return of ${loan.quantity}x ${loan.item_name}!`;
+        setSuccessMsg(msg);
+        onSuccess(msg);
+        closeEqPanel();
+        setTimeout(() => setSuccessMsg(null), 4000);
+      } else {
+        const res = await markLoanReturnPending(loan, profile);
+        if (!res.ok) {
+          setEqError(res.error || 'Could not submit return request.');
+          return;
+        }
+        const msg = `Return request sent for ${loan.quantity}x ${loan.item_name} — waiting admin verification.`;
+        setSuccessMsg(msg);
+        onSuccess(msg);
+        closeEqPanel();
+        setTimeout(() => setSuccessMsg(null), 4000);
       }
-      await syncAvailabilityToday(
-        eqScan.item,
-        equipmentLoans.map((l) => (l.id === loan.id ? { ...l, status: 'Returned' as const, returned_at: nowIso } : l))
-      );
-      void logActivity(
-        profile,
-        'Equipment',
-        'Equipment returned',
-        `${loan.quantity}x ${loan.item_name} returned by ${loan.borrower_name} (${loan.matric_no}) via QR scan` +
-          (loan.user_id !== profile.id ? ` — marked by ${profile.full_name}` : '')
-      );
-      const msg = `Returned ${loan.quantity}x ${loan.item_name}!`;
-      setSuccessMsg(msg);
-      onSuccess(msg);
-      closeEqPanel();
-      setTimeout(() => setSuccessMsg(null), 4000);
     } finally {
       setEqBusy(false);
     }
@@ -459,17 +453,36 @@ export default function QrScannerModal({
               {eqActiveLoans.length > 0 && (
                 <div className="space-y-2">
                   <div className="font-extrabold text-slate-800">{isAdmin ? 'Currently borrowed' : 'You are holding this'}</div>
-                  {eqActiveLoans.map((l) => (
-                    <div key={l.id} className="flex items-center justify-between gap-2 bg-white rounded-xl border border-slate-200 px-3 py-2">
-                      <div className="min-w-0">
-                        <div className="font-bold text-slate-900">{l.quantity}x {isAdmin ? `• ${l.borrower_name}` : ''}</div>
-                        <div className="text-[11px] text-slate-500">Due {l.return_date}</div>
+                  {eqActiveLoans.map((l) => {
+                    const awaitingVerify = isReturnPending(l);
+                    return (
+                      <div key={l.id} className="flex items-center justify-between gap-2 bg-white rounded-xl border border-slate-200 px-3 py-2">
+                        <div className="min-w-0">
+                          <div className="font-bold text-slate-900">{l.quantity}x {isAdmin ? `• ${l.borrower_name}` : ''}</div>
+                          <div className="text-[11px] text-slate-500">
+                            {awaitingVerify ? 'Return pending admin verify' : `Due ${l.return_date}`}
+                          </div>
+                        </div>
+                        {awaitingVerify && !isAdmin ? (
+                          <span className="px-2.5 py-1 rounded-lg bg-indigo-50 text-indigo-800 border border-indigo-200 text-[11px] font-bold shrink-0">
+                            Pending Verify
+                          </span>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={eqBusy}
+                            onClick={() => handleEqReturn(l)}
+                            className={`inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-white font-bold cursor-pointer shrink-0 ${
+                              isAdmin ? 'bg-emerald-600 hover:bg-emerald-500' : 'bg-indigo-600 hover:bg-indigo-500'
+                            }`}
+                          >
+                            {eqBusy ? <Loader2 className="w-3 h-3 animate-spin" /> : <RotateCcw className="w-3 h-3" />}
+                            <span>{isAdmin ? (awaitingVerify ? 'Verify Return' : 'Mark Returned') : 'Request Return'}</span>
+                          </button>
+                        )}
                       </div>
-                      <button type="button" disabled={eqBusy} onClick={() => handleEqReturn(l)} className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white font-bold cursor-pointer shrink-0">
-                        {eqBusy ? <Loader2 className="w-3 h-3 animate-spin" /> : <RotateCcw className="w-3 h-3" />}<span>Return</span>
-                      </button>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
 

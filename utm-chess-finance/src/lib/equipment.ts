@@ -1,5 +1,26 @@
 import { supabase, EquipmentItem, EquipmentLoan, UserProfile, logActivity } from '@/lib/supabase';
 
+export const APPROVAL_REQ_TAG = '[APPROVAL_REQUIRED]';
+export const PENDING_APPROVAL_TAG = '[PENDING_APPROVAL]';
+export const RETURN_PENDING_TAG = '[RETURN_PENDING]';
+
+export function stripEquipmentTags(text: string | null | undefined): string {
+  return String(text || '')
+    .replace(/\[APPROVAL_REQUIRED\]/g, '')
+    .replace(/\[PENDING_APPROVAL\]/g, '')
+    .replace(/\[RETURN_PENDING\]/g, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+}
+
+export function isReturnPending(loan: EquipmentLoan): boolean {
+  return (
+    Boolean(loan.return_pending) ||
+    (loan.status as string) === 'Return Pending' ||
+    String(loan.purpose || '').includes(RETURN_PENDING_TAG)
+  );
+}
+
 /** Local (not UTC) YYYY-MM-DD, so Malaysia time doesn't roll back a day before 8 AM. */
 export function localDateStr(input: Date | string = new Date()): string {
   const d = typeof input === 'string' ? new Date(input) : input;
@@ -32,11 +53,22 @@ export type LoanApproval = 'Pending' | 'Approved' | 'Rejected' | 'Cancelled';
 /** Normalize equipment_loans rows across both original (equipment_id/remarks) and modern (item_id/purpose) schemas. */
 export function normalizeEquipmentLoan(raw: Record<string, unknown>): EquipmentLoan {
   const rawStatus = String(raw.status || 'Borrowed');
+  const rawPurpose = String(raw.purpose ?? raw.remarks ?? '');
+  const hasPendingTag = rawPurpose.includes(PENDING_APPROVAL_TAG);
+  const hasReturnTag = rawPurpose.includes(RETURN_PENDING_TAG) || rawStatus === 'Return Pending';
+
   const approvalStatus = raw.approval_status
     ? (String(raw.approval_status) as EquipmentLoan['approval_status'])
-    : rawStatus === 'Pending'
+    : rawStatus === 'Pending' || hasPendingTag
     ? 'Pending'
     : 'Approved';
+
+  const normalizedStatus: EquipmentLoan['status'] =
+    rawStatus === 'Returned'
+      ? 'Returned'
+      : rawStatus === 'Overdue'
+      ? 'Overdue'
+      : 'Borrowed';
 
   return {
     id: String(raw.id || ''),
@@ -47,10 +79,11 @@ export function normalizeEquipmentLoan(raw: Record<string, unknown>): EquipmentL
     matric_no: String(raw.matric_no || ''),
     phone_number: String(raw.phone_number || ''),
     quantity: Number(raw.quantity ?? 1),
-    purpose: String(raw.purpose ?? raw.remarks ?? ''),
+    purpose: stripEquipmentTags(rawPurpose),
     borrow_date: String(raw.borrow_date || ''),
     return_date: String(raw.return_date || ''),
-    status: (rawStatus as EquipmentLoan['status']) || 'Borrowed',
+    status: normalizedStatus,
+    return_pending: hasReturnTag && normalizedStatus !== 'Returned',
     returned_at: raw.returned_at ? String(raw.returned_at) : null,
     approval_status: approvalStatus,
     approved_by: raw.approved_by ? String(raw.approved_by) : null,
@@ -68,9 +101,12 @@ export function normalizeEquipmentItem(
 ): EquipmentItem {
   const id = String(raw.id || '');
   const total = Number(raw.total_quantity ?? 1);
+  const rawNotes = String(raw.notes ?? raw.remarks ?? '');
+  const requiresApproval = Boolean(raw.requires_approval) || rawNotes.includes(APPROVAL_REQ_TAG);
+
   let avail: number;
   if (raw.available_quantity !== undefined && raw.available_quantity !== null) {
-    avail = Number(raw.available_quantity);
+    avail = Math.max(0, Math.min(total, Number(raw.available_quantity)));
   } else if (loans) {
     const today = localDateStr();
     avail = Math.max(0, total - unitsInUseOnDay(loans, id, today, today));
@@ -85,8 +121,8 @@ export function normalizeEquipmentItem(
     total_quantity: total,
     available_quantity: avail,
     location: String(raw.location || 'Club Storage Room'),
-    notes: String(raw.notes ?? raw.remarks ?? ''),
-    requires_approval: Boolean(raw.requires_approval),
+    notes: stripEquipmentTags(rawNotes),
+    requires_approval: requiresApproval,
     deleted_at: raw.deleted_at ? String(raw.deleted_at) : null,
     deleted_by: raw.deleted_by ? String(raw.deleted_by) : null,
     created_at: String(raw.created_at || ''),
@@ -103,13 +139,13 @@ export function approvalOf(loan: EquipmentLoan): LoanApproval {
 /** Does this loan block stock on the given calendar day? */
 export function loanOccupiesDay(loan: EquipmentLoan, day: string, today: string): boolean {
   const a = approvalOf(loan);
-  if (a === 'Rejected' || a === 'Cancelled') return false;
+  if (a === 'Rejected' || a === 'Cancelled' || a === 'Pending') return false;
   if (!loan.borrow_date || loan.borrow_date > day) return false;
-  if (loan.status === 'Returned') {
+  if (loan.status === 'Returned' && !isReturnPending(loan)) {
     const end = loan.returned_at ? localDateStr(loan.returned_at) : loan.return_date;
     return day <= (end || loan.return_date);
   }
-  // Not returned yet: occupies until due date; if overdue, the unit is still physically out.
+  // Not returned yet (or pending admin return verification): occupies until due date or today if overdue.
   return day <= loan.return_date || loan.return_date < today;
 }
 
@@ -117,6 +153,19 @@ export function unitsInUseOnDay(loans: EquipmentLoan[], itemId: string, day: str
   return loans
     .filter((l) => l.item_id === itemId && loanOccupiesDay(l, day, today))
     .reduce((s, l) => s + Number(l.quantity || 0), 0);
+}
+
+/** Respect manual Admin/Owner available_quantity overrides while defaulting to computed availability. */
+export function effectiveAvailableToday(
+  item: EquipmentItem,
+  loans: EquipmentLoan[],
+  today = localDateStr()
+): number {
+  const total = Math.max(0, Number(item.total_quantity || 0));
+  if (item.available_quantity !== undefined && item.available_quantity !== null && Number.isFinite(Number(item.available_quantity))) {
+    return Math.max(0, Math.min(total, Number(item.available_quantity)));
+  }
+  return Math.max(0, total - unitsInUseOnDay(loans, item.id, today, today));
 }
 
 export function maxUnitsInUseInRange(
@@ -140,7 +189,11 @@ export function availableForRange(
   end: string,
   today: string
 ): number {
-  return Math.max(0, Number(item.total_quantity) - maxUnitsInUseInRange(loans, item.id, start, end, today));
+  const total = Math.max(0, Number(item.total_quantity || 0));
+  const todayUsed = unitsInUseOnDay(loans, item.id, today, today);
+  const availToday = effectiveAvailableToday(item, loans, today);
+  const adminCap = Math.min(total, availToday + todayUsed);
+  return Math.max(0, adminCap - maxUnitsInUseInRange(loans, item.id, start, end, today));
 }
 
 /** Equipment QR payload printed on stickers. */
@@ -199,8 +252,9 @@ export async function submitLoanRequest({
     return { ...base, error: `Only ${avail} unit(s) are free for the whole period ${startDate} → ${endDate}.` };
   }
 
-  const cleanPurpose = purpose.trim() || 'Club Activity';
-  const statusForLegacy = approval === 'Pending' ? 'Pending' : 'Borrowed';
+  const cleanPurpose = stripEquipmentTags(purpose) || 'Club Activity';
+  const taggedPurpose =
+    approval === 'Pending' ? `${cleanPurpose} ${PENDING_APPROVAL_TAG}`.trim() : cleanPurpose;
 
   const modernCore = {
     item_id: item.id,
@@ -216,40 +270,49 @@ export async function submitLoanRequest({
     status: 'Borrowed',
   };
 
-  const candidates: Record<string, unknown>[] = [
-    // 1. Modern full schema
-    { ...modernCore, approval_status: approval },
-    // 2. Modern core schema without approval_status
-    { ...modernCore, status: statusForLegacy },
-    // 3. Original Supabase schema (equipment_id, equipment_name, application_date, remarks)
-    {
-      equipment_id: item.id,
-      equipment_name: item.item_name,
-      user_id: profile.id,
-      borrower_name: profile.full_name,
-      matric_no: profile.matric_no,
-      phone_number: profile.phone_number || '',
-      quantity,
-      application_date: today,
-      borrow_date: startDate,
-      return_date: endDate,
-      status: statusForLegacy,
-      remarks: cleanPurpose,
-    },
-    // 4. Minimal original schema fallback
-    {
-      equipment_id: item.id,
-      equipment_name: item.item_name,
-      user_id: profile.id,
-      borrower_name: profile.full_name,
-      matric_no: profile.matric_no,
-      phone_number: profile.phone_number || '',
-      quantity,
-      borrow_date: startDate,
-      return_date: endDate,
-      status: 'Borrowed',
-    },
-  ];
+  const candidates: Record<string, unknown>[] =
+    approval === 'Pending'
+      ? [
+          // 1. Modern schema with explicit approval_status column
+          { ...modernCore, approval_status: 'Pending' },
+          // 2. Legacy/partial schema if status allows 'Pending'
+          { ...modernCore, status: 'Pending' },
+          // 3. Fallback guaranteed to preserve Pending status even under strict status CHECK constraints
+          { ...modernCore, purpose: taggedPurpose, status: 'Borrowed' },
+          // 4. Original schema fallback with [PENDING_APPROVAL] tag in remarks
+          {
+            equipment_id: item.id,
+            equipment_name: item.item_name,
+            user_id: profile.id,
+            borrower_name: profile.full_name,
+            matric_no: profile.matric_no,
+            phone_number: profile.phone_number || '',
+            quantity,
+            application_date: today,
+            borrow_date: startDate,
+            return_date: endDate,
+            status: 'Borrowed',
+            remarks: taggedPurpose,
+          },
+        ]
+      : [
+          { ...modernCore, approval_status: 'Approved' },
+          modernCore,
+          {
+            equipment_id: item.id,
+            equipment_name: item.item_name,
+            user_id: profile.id,
+            borrower_name: profile.full_name,
+            matric_no: profile.matric_no,
+            phone_number: profile.phone_number || '',
+            quantity,
+            application_date: today,
+            borrow_date: startDate,
+            return_date: endDate,
+            status: 'Borrowed',
+            remarks: cleanPurpose,
+          },
+        ];
 
   let lastError: string | null = null;
   let inserted = false;
@@ -266,11 +329,13 @@ export async function submitLoanRequest({
     return { ...base, error: lastError || 'Could not save borrow record.' };
   }
 
+  // Only deduct available_quantity immediately for Approved non-future borrows
   if (!isFuture && approval === 'Approved') {
-    const inUse = unitsInUseOnDay(loans, item.id, today, today) + quantity;
+    const currentAvail = effectiveAvailableToday(item, loans, today);
+    const nextAvail = Math.max(0, currentAvail - quantity);
     await supabase
       .from('equipment_items')
-      .update({ available_quantity: Math.max(0, item.total_quantity - inUse) })
+      .update({ available_quantity: nextAvail })
       .eq('id', item.id);
   }
 
@@ -281,18 +346,103 @@ export async function submitLoanRequest({
     `${profile.full_name} (${profile.matric_no}) ${
       approval === 'Pending' ? 'requested' : isFuture ? 'reserved' : 'borrowed'
     } ${quantity}x ${item.item_name} for ${startDate} → ${endDate}` +
-      (purpose.trim() ? ` — ${purpose.trim()}` : '')
+      (cleanPurpose ? ` — ${cleanPurpose}` : '')
   );
 
   return { ok: true, quantity, approval, isFuture };
 }
 
-/** Re-sync equipment_items.available_quantity with "units free today". */
-export async function syncAvailabilityToday(item: EquipmentItem, loansAfter: EquipmentLoan[]) {
+/** Update equipment_loans with graceful column/schema fallbacks. */
+export async function updateLoanWithFallback(
+  loanId: string,
+  candidates: Record<string, unknown>[]
+): Promise<{ ok: boolean; error?: string }> {
+  let lastError: string | undefined;
+  for (const payload of candidates) {
+    const { error } = await supabase.from('equipment_loans').update(payload).eq('id', loanId);
+    if (!error) return { ok: true };
+    lastError = error.message;
+  }
+  return { ok: false, error: lastError };
+}
+
+/** Member submits return request; loan stays active/occupying stock until an Admin verifies it. */
+export async function markLoanReturnPending(
+  loan: EquipmentLoan,
+  actor: UserProfile
+): Promise<{ ok: boolean; error?: string }> {
+  const cleanPurpose = stripEquipmentTags(loan.purpose) || 'Club Activity';
+  const taggedPurpose = `${cleanPurpose} ${RETURN_PENDING_TAG}`.trim();
+  const res = await updateLoanWithFallback(loan.id, [
+    { purpose: taggedPurpose },
+    { remarks: taggedPurpose },
+  ]);
+  if (!res.ok) return res;
+
+  void logActivity(
+    actor,
+    'Equipment',
+    'Equipment return requested',
+    `${actor.full_name} (${actor.matric_no}) marked ${loan.quantity}x ${loan.item_name} for return verification`
+  );
+  return { ok: true };
+}
+
+/** Admin verifies physical return (or reverts false return claim) and updates availability cleanly. */
+export async function markLoanReturnedVerified(
+  item: EquipmentItem | undefined,
+  loan: EquipmentLoan,
+  loansBefore: EquipmentLoan[],
+  actor: UserProfile
+): Promise<{ ok: boolean; error?: string }> {
+  const nowIso = new Date().toISOString();
+  const cleanPurpose = stripEquipmentTags(loan.purpose);
+  const res = await updateLoanWithFallback(loan.id, [
+    { status: 'Returned', returned_at: nowIso, purpose: cleanPurpose },
+    { status: 'Returned', returned_at: nowIso },
+    { status: 'Returned', remarks: cleanPurpose },
+    { status: 'Returned' },
+  ]);
+  if (!res.ok) return res;
+
+  if (item) {
+    const loansAfter = loansBefore.map((l) =>
+      l.id === loan.id
+        ? { ...l, status: 'Returned' as const, return_pending: false, returned_at: nowIso }
+        : l
+    );
+    await syncAvailabilityToday(item, loansAfter, loansBefore);
+  }
+
+  void logActivity(
+    actor,
+    'Equipment',
+    'Equipment return verified',
+    `${actor.full_name} verified return of ${loan.quantity}x ${loan.item_name} from ${loan.borrower_name} (${loan.matric_no})`
+  );
+  return { ok: true };
+}
+
+/** Re-sync equipment_items.available_quantity preserving any manual Admin/Owner adjustment. */
+export async function syncAvailabilityToday(
+  item: EquipmentItem,
+  loansAfter: EquipmentLoan[],
+  loansBefore?: EquipmentLoan[]
+) {
   const today = localDateStr();
-  const inUse = unitsInUseOnDay(loansAfter, item.id, today, today);
+  const total = Math.max(0, Number(item.total_quantity || 0));
+  const afterInUse = unitsInUseOnDay(loansAfter, item.id, today, today);
+  let nextAvail = Math.max(0, total - afterInUse);
+
+  if (loansBefore && item.available_quantity !== undefined && item.available_quantity !== null) {
+    const beforeInUse = unitsInUseOnDay(loansBefore, item.id, today, today);
+    const expectedBefore = Math.max(0, total - beforeInUse);
+    const manualOffset = Number(item.available_quantity) - expectedBefore;
+    nextAvail = Math.max(0, Math.min(total, nextAvail + manualOffset));
+  }
+
   await supabase
     .from('equipment_items')
-    .update({ available_quantity: Math.max(0, item.total_quantity - inUse) })
+    .update({ available_quantity: nextAvail })
     .eq('id', item.id);
 }
