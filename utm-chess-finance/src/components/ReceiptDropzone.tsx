@@ -249,7 +249,7 @@ export default function ReceiptDropzone({
   const [internalFile, setInternalFile] = useState<File | null>(null);
   const [sourceFiles, setSourceFiles] = useState<File[]>([]);
   const [scanning, setScanning] = useState(false);
-  const [scanEngineBadge, setScanEngineBadge] = useState<'ocr' | null>(null);
+  const [scanEngineBadge, setScanEngineBadge] = useState<'ai' | 'ocr' | null>(null);
   const [scanStatusLabel, setScanStatusLabel] = useState<string>('');
   const [progress, setProgress] = useState(0);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -379,11 +379,103 @@ export default function ReceiptDropzone({
     if (!onScanComplete || filesToScan.length === 0) return;
     setErrorMsg(null);
 
-    const imageTargets = filesToScan.filter(
-      (f) => !(f.type === 'application/pdf' || f.name.toLowerCase().endsWith('.pdf'))
-    );
+    const isPdf = (f: File) => f.type === 'application/pdf' || f.name.toLowerCase().endsWith('.pdf');
+    const imageTargets = filesToScan.filter((f) => !isPdf(f));
+    const pdfTargets = filesToScan.filter(isPdf);
+
+    if (imageTargets.length === 0 && pdfTargets.length > 0) {
+      const pdfFile = pdfTargets[0];
+      setScanning(true);
+      setProgress(30);
+      setScanEngineBadge(null);
+      setScanStatusLabel('Reading PDF receipt...');
+      try {
+        const formData = new FormData();
+        formData.append('file', pdfFile);
+        const res = await fetch('/api/receipt-pdf-scan', {
+          method: 'POST',
+          body: formData,
+        });
+        setProgress(80);
+        const data = (await res.json()) as {
+          ok?: boolean;
+          merchant?: string;
+          amount?: number | null;
+          date?: string | null;
+          suggestedCategory?: string;
+          taxAmount?: number | null;
+          rawText?: string;
+          confidence?: number;
+        };
+
+        if (data?.ok) {
+          const fallbackParsed = parseMalaysianReceipt(
+            data.rawText || '',
+            data.confidence || 92
+          );
+          const finalAmount =
+            typeof data.amount === 'number' && Number.isFinite(data.amount) && data.amount > 0
+              ? data.amount
+              : fallbackParsed.amount;
+          const finalMerchant = (data.merchant || fallbackParsed.merchant || '').trim();
+          const finalDate = data.date || fallbackParsed.date || null;
+          const finalCategory = data.suggestedCategory || fallbackParsed.suggestedCategory || '';
+          const finalConfidence = Number(data.confidence || fallbackParsed.confidence || 90);
+
+          if (finalAmount !== null || finalMerchant || finalDate) {
+            setProgress(100);
+            setScanEngineBadge('ai');
+            onScanComplete({
+              amount: finalAmount,
+              merchant: finalMerchant,
+              date: finalDate,
+              suggestedCategory: finalCategory,
+              taxAmount: typeof data.taxAmount === 'number' ? data.taxAmount : null,
+              anomalyFlags: fallbackParsed.anomalyFlags,
+              scanEngine: 'ai',
+              confidence: finalConfidence,
+              rawText: data.rawText || '',
+              items: [
+                {
+                  fileName: pdfFile.name,
+                  amount: finalAmount,
+                  merchant: finalMerchant,
+                  date: finalDate,
+                  confidence: finalConfidence,
+                  rawText: data.rawText || '',
+                },
+              ],
+              fileNames: [pdfFile.name],
+            });
+
+            const missing: string[] = [];
+            if (finalAmount === null) missing.push('amount');
+            if (!finalMerchant) missing.push('merchant');
+            if (!finalDate) missing.push('date');
+            if (missing.length > 0) {
+              setErrorMsg(
+                `Couldn't find the ${missing.join(', ')}. Please fill ${
+                  missing.length > 1 ? 'those' : 'that'
+                } in manually.`
+              );
+            }
+            return;
+          }
+        }
+
+        setErrorMsg('Could not auto-read this PDF receipt. Please fill in the details manually.');
+      } catch {
+        setErrorMsg('Could not auto-read this PDF receipt. Please fill in the details manually.');
+      } finally {
+        setScanning(false);
+        setProgress(0);
+        setScanStatusLabel('');
+      }
+      return;
+    }
+
     if (imageTargets.length === 0) {
-      setErrorMsg('PDF invoices cannot be auto-read. Upload or scan a receipt photo (JPG / PNG) to auto-fill, or type the details in manually.');
+      setErrorMsg('Upload or scan a receipt (JPG, PNG, or PDF) to auto-fill, or type the details in manually.');
       return;
     }
 
@@ -796,7 +888,10 @@ export default function ReceiptDropzone({
           const picked = e.target.files ? Array.from(e.target.files) : [];
           const mode = uploadModeRef.current;
           e.target.value = '';
-          const shouldAutoScan = mode === 'append' || picked.length > 1;
+          const hasPdf = picked.some(
+            (f) => f.type === 'application/pdf' || f.name.toLowerCase().endsWith('.pdf')
+          );
+          const shouldAutoScan = mode === 'append' || picked.length > 1 || hasPdf;
           void handleIncomingFiles(picked, mode, shouldAutoScan);
         }}
         className="hidden"
@@ -841,7 +936,7 @@ export default function ReceiptDropzone({
               </span>
               {scanEngineBadge && (
                 <span className="px-2 py-0.5 rounded-full text-[10px] font-bold shrink-0 bg-slate-200 dark:bg-white/10 text-slate-700 dark:text-slate-200">
-                  Local Scanner
+                  {scanEngineBadge === 'ai' ? 'AI PDF Scan' : 'Local Scanner'}
                 </span>
               )}
             </div>
