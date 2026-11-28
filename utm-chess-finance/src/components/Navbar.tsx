@@ -767,7 +767,7 @@ export default function Navbar({
                     variant="drawer"
                     clubName={clubName}
                     darkMode={darkMode}
-                    onBeforeOpen={() => setDrawerOpen(false)}
+                    onAfterClose={() => setDrawerOpen(false)}
                   />
                 </div>
               </div>

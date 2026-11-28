@@ -47,14 +47,14 @@ interface PwaInstallButtonProps {
   clubName: string;
   variant: 'pill' | 'drawer';
   darkMode?: boolean;
-  onBeforeOpen?: () => void;
+  onAfterClose?: () => void;
 }
 
 export default function PwaInstallButton({
   clubName,
   variant,
   darkMode = false,
-  onBeforeOpen,
+  onAfterClose,
 }: PwaInstallButtonProps) {
   const [deferredPrompt, setDeferredPrompt] = useState<BeforeInstallPromptEvent | null>(
     () => sharedDeferredPrompt
@@ -91,8 +91,12 @@ export default function PwaInstallButton({
 
   if (isStandalone) return null;
 
+  const closeGuide = () => {
+    setGuideOpen(false);
+    onAfterClose?.();
+  };
+
   const handleClick = async () => {
-    onBeforeOpen?.();
     const activePrompt = sharedDeferredPrompt || deferredPrompt;
     if (activePrompt) {
       try {
@@ -101,6 +105,7 @@ export default function PwaInstallButton({
         if (choice?.outcome === 'accepted') {
           sharedDeferredPrompt = null;
           notifyPromptSubscribers();
+          onAfterClose?.();
           return;
         }
       } catch {
@@ -140,7 +145,7 @@ export default function PwaInstallButton({
 
       <ModalShell
         open={guideOpen}
-        onClose={() => setGuideOpen(false)}
+        onClose={closeGuide}
         zIndexClass="z-[80]"
         maxWidthClass="max-w-sm"
         ariaLabel={`Install ${displayName} App`}
@@ -159,7 +164,7 @@ export default function PwaInstallButton({
             </div>
             <button
               type="button"
-              onClick={() => setGuideOpen(false)}
+              onClick={closeGuide}
               className="p-1 rounded-lg text-slate-400 hover:text-white hover:bg-white/10 cursor-pointer"
               aria-label="Close install guide"
             >
@@ -217,7 +222,7 @@ export default function PwaInstallButton({
             <div className="flex justify-end pt-1">
               <button
                 type="button"
-                onClick={() => setGuideOpen(false)}
+                onClick={closeGuide}
                 className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold cursor-pointer"
               >
                 <CheckCircle2 className="w-3.5 h-3.5" />
