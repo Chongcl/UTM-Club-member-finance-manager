@@ -276,7 +276,7 @@ export default function EquipmentSection({
           ? supabase.from('equipment_items').update(payload).eq('id', editingItem.id)
           : supabase.from('equipment_items').insert(payload);
 
-      let { error } = await write({ ...base, requires_approval: requiresApproval });
+      let { error } = await write({ ...base, notes: fallbackNotes, requires_approval: requiresApproval });
       if (error) {
         ({ error } = await write({ ...base, notes: fallbackNotes }));
         if (error) {

@@ -57,11 +57,15 @@ export function normalizeEquipmentLoan(raw: Record<string, unknown>): EquipmentL
   const hasPendingTag = rawPurpose.includes(PENDING_APPROVAL_TAG);
   const hasReturnTag = rawPurpose.includes(RETURN_PENDING_TAG) || rawStatus === 'Return Pending';
 
-  const approvalStatus = raw.approval_status
-    ? (String(raw.approval_status) as EquipmentLoan['approval_status'])
-    : rawStatus === 'Pending' || hasPendingTag
-    ? 'Pending'
-    : 'Approved';
+  const explicitRawApproval = raw.approval_status ? String(raw.approval_status) : null;
+  const approvalStatus: EquipmentLoan['approval_status'] =
+    explicitRawApproval === 'Rejected' || explicitRawApproval === 'Cancelled'
+      ? explicitRawApproval
+      : rawStatus === 'Pending' || hasPendingTag
+      ? 'Pending'
+      : explicitRawApproval === 'Pending' || explicitRawApproval === 'Approved'
+      ? explicitRawApproval
+      : 'Approved';
 
   const normalizedStatus: EquipmentLoan['status'] =
     rawStatus === 'Returned'
@@ -155,17 +159,23 @@ export function unitsInUseOnDay(loans: EquipmentLoan[], itemId: string, day: str
     .reduce((s, l) => s + Number(l.quantity || 0), 0);
 }
 
-/** Respect manual Admin/Owner available_quantity overrides while defaulting to computed availability. */
+/** Always deduct active/unreturned loans and honor lower manual Admin/Owner stock caps. */
 export function effectiveAvailableToday(
   item: EquipmentItem,
   loans: EquipmentLoan[],
   today = localDateStr()
 ): number {
   const total = Math.max(0, Number(item.total_quantity || 0));
-  if (item.available_quantity !== undefined && item.available_quantity !== null && Number.isFinite(Number(item.available_quantity))) {
-    return Math.max(0, Math.min(total, Number(item.available_quantity)));
+  const computedFromLoans = Math.max(0, total - unitsInUseOnDay(loans, item.id, today, today));
+  if (
+    item.available_quantity !== undefined &&
+    item.available_quantity !== null &&
+    Number.isFinite(Number(item.available_quantity))
+  ) {
+    const dbAvail = Math.max(0, Math.min(total, Number(item.available_quantity)));
+    return Math.min(computedFromLoans, dbAvail);
   }
-  return Math.max(0, total - unitsInUseOnDay(loans, item.id, today, today));
+  return computedFromLoans;
 }
 
 export function maxUnitsInUseInRange(
@@ -273,10 +283,10 @@ export async function submitLoanRequest({
   const candidates: Record<string, unknown>[] =
     approval === 'Pending'
       ? [
-          // 1. Modern schema with explicit approval_status column
-          { ...modernCore, approval_status: 'Pending' },
+          // 1. Modern schema with explicit approval_status + tag backup in case DB default overrides
+          { ...modernCore, purpose: taggedPurpose, approval_status: 'Pending' },
           // 2. Legacy/partial schema if status allows 'Pending'
-          { ...modernCore, status: 'Pending' },
+          { ...modernCore, purpose: taggedPurpose, status: 'Pending' },
           // 3. Fallback guaranteed to preserve Pending status even under strict status CHECK constraints
           { ...modernCore, purpose: taggedPurpose, status: 'Borrowed' },
           // 4. Original schema fallback with [PENDING_APPROVAL] tag in remarks
