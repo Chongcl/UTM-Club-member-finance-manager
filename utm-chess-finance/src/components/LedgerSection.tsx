@@ -46,6 +46,10 @@ import {
   ChevronDown,
   ChevronRight,
   AlertTriangle,
+  Paperclip,
+  FileText,
+  Image as ImageIcon,
+  Download,
 } from 'lucide-react';
 
 export interface LedgerEntryItem {
@@ -111,6 +115,9 @@ interface UnifiedFinanceRow {
   amount: number;
   runningBalance: number;
   attachmentUrl?: string;
+  attachmentName?: string;
+  secondaryAttachmentUrl?: string;
+  secondaryAttachmentLabel?: string;
   rawLedger?: LedgerEntryItem;
   rawClaim?: Claim;
   rawFee?: ActivityFeePayment;
@@ -154,6 +161,77 @@ const ACTIVITY_PALETTE = [
   'bg-teal-50 text-teal-800 border-teal-200',
   'bg-rose-50 text-rose-800 border-rose-200',
 ];
+
+const RECEIPT_FILE_ACCEPT =
+  'image/*,application/pdf,.pdf,.jpg,.jpeg,.png,.webp,.gif,.heic,.heif,.doc,.docx,.xls,.xlsx';
+const MAX_DATA_URL_FALLBACK_BYTES = 6 * 1024 * 1024;
+
+function isPdfAttachment(url?: string, name?: string): boolean {
+  const lowerUrl = (url || '').trim().toLowerCase();
+  const lowerName = (name || '').trim().toLowerCase();
+  if (lowerUrl.startsWith('data:application/pdf')) return true;
+  if (lowerName.endsWith('.pdf')) return true;
+  const cleanPath = lowerUrl.split('?')[0].split('#')[0];
+  return cleanPath.endsWith('.pdf');
+}
+
+function isImageAttachment(url?: string, name?: string): boolean {
+  const lowerUrl = (url || '').trim().toLowerCase();
+  const lowerName = (name || '').trim().toLowerCase();
+  if (lowerUrl.startsWith('data:image/')) return true;
+  const imgExts = ['.jpg', '.jpeg', '.png', '.webp', '.gif', '.bmp', '.avif', '.heic', '.heif'];
+  const cleanPath = lowerUrl.split('?')[0].split('#')[0];
+  return imgExts.some((ext) => lowerName.endsWith(ext) || cleanPath.endsWith(ext));
+}
+
+function getAttachmentDisplayLabel(url?: string, name?: string): string {
+  const trimmedName = (name || '').trim();
+  if (trimmedName) return trimmedName;
+  const rawUrl = (url || '').trim();
+  if (rawUrl && !rawUrl.startsWith('data:')) {
+    const cleanPath = rawUrl.split('?')[0].split('#')[0];
+    const lastSeg = cleanPath.split('/').pop() || '';
+    try {
+      const decoded = decodeURIComponent(lastSeg).trim();
+      if (decoded) return decoded;
+    } catch {
+      if (lastSeg) return lastSeg;
+    }
+  }
+  if (isPdfAttachment(url, name)) return 'PDF Proof';
+  if (isImageAttachment(url, name)) return 'Image Receipt';
+  return 'Receipt';
+}
+
+function formatFileSize(bytes: number): string {
+  if (!bytes || bytes <= 0) return '0 KB';
+  if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function dataUrlToBlobUrl(dataUrl: string): string | null {
+  try {
+    const commaIdx = dataUrl.indexOf(',');
+    if (commaIdx === -1) return null;
+    const header = dataUrl.slice(0, commaIdx);
+    const body = dataUrl.slice(commaIdx + 1);
+    const mimeMatch = /^data:([^;]+)/i.exec(header);
+    const mime = mimeMatch ? mimeMatch[1] : 'application/octet-stream';
+    const isBase64 = /;base64/i.test(header);
+    if (isBase64) {
+      const binary = atob(body);
+      const len = binary.length;
+      const bytes = new Uint8Array(len);
+      for (let i = 0; i < len; i++) {
+        bytes[i] = binary.charCodeAt(i);
+      }
+      return URL.createObjectURL(new Blob([bytes], { type: mime }));
+    }
+    return URL.createObjectURL(new Blob([decodeURIComponent(body)], { type: mime }));
+  } catch {
+    return null;
+  }
+}
 
 function todayIso(): string {
   return new Date().toISOString().split('T')[0];
@@ -476,12 +554,14 @@ export default function LedgerSection({
 
   // Bottom + Add Row (always-ready Excel-style row)
   const quickDescRef = useRef<HTMLInputElement | null>(null);
+  const qaFileInputRef = useRef<HTMLInputElement | null>(null);
   const [qaDate, setQaDate] = useState(todayIso());
   const [qaTitle, setQaTitle] = useState('');
   const [qaEvent, setQaEvent] = useState('General Club Fund');
   const [qaIn, setQaIn] = useState('');
   const [qaOut, setQaOut] = useState('');
   const [qaAccount, setQaAccount] = useState<AccountType>('Bank');
+  const [qaAttachmentFile, setQaAttachmentFile] = useState<File | null>(null);
   const [qaSaving, setQaSaving] = useState(false);
 
   // Opening Savings Modal
@@ -503,8 +583,44 @@ export default function LedgerSection({
   const [entryDate, setEntryDate] = useState(todayIso());
   const [notes, setNotes] = useState('');
   const [attachmentFile, setAttachmentFile] = useState<File | null>(null);
+  const [removeExistingAttachment, setRemoveExistingAttachment] = useState(false);
   const [savingEntry, setSavingEntry] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [uploadingRowId, setUploadingRowId] = useState<string | null>(null);
+
+  // Receipt / Proof Preview Modal
+  const [previewAttachment, setPreviewAttachment] = useState<{
+    title: string;
+    primaryUrl: string;
+    primaryName: string;
+    primaryLabel: string;
+    secondaryUrl?: string;
+    secondaryName?: string;
+    secondaryLabel?: string;
+    canReplaceRow?: UnifiedFinanceRow;
+  } | null>(null);
+  const [previewTab, setPreviewTab] = useState<'primary' | 'secondary'>('primary');
+  const [previewBlobUrl, setPreviewBlobUrl] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!previewAttachment) {
+      setPreviewBlobUrl(null);
+      return;
+    }
+    const activeUrl =
+      previewTab === 'secondary' && previewAttachment.secondaryUrl
+        ? previewAttachment.secondaryUrl
+        : previewAttachment.primaryUrl;
+    if (!activeUrl.startsWith('data:')) {
+      setPreviewBlobUrl(null);
+      return;
+    }
+    const blobUrl = dataUrlToBlobUrl(activeUrl);
+    setPreviewBlobUrl(blobUrl);
+    return () => {
+      if (blobUrl) URL.revokeObjectURL(blobUrl);
+    };
+  }, [previewAttachment, previewTab]);
 
   // Import Excel / Paste Modal
   const [showImportModal, setShowImportModal] = useState(false);
@@ -680,7 +796,8 @@ export default function LedgerSection({
         personShort: shortPersonName(e.person_in_charge),
         accountType: accountOf(e.account_type),
         amount: Number(e.amount) || 0,
-        attachmentUrl: e.attachment_url,
+        attachmentUrl: e.attachment_url || undefined,
+        attachmentName: e.attachment_name || undefined,
         rawLedger: e,
       });
     }
@@ -689,6 +806,8 @@ export default function LedgerSection({
       const { netAmt, advGiven } = resolveClaimNetDeduction(c);
       if (advGiven > 0 && netAmt <= 0) continue;
       const matchedBudget = budgets.find((b) => b.id === c.budget_id);
+      const hasReceipt = Boolean(c.receipt_url);
+      const hasPayout = Boolean(c.payout_proof_url);
       raw.push({
         uid: `claim-${c.id}`,
         recordId: c.id,
@@ -703,7 +822,14 @@ export default function LedgerSection({
         personShort: shortPersonName(c.claimant_name),
         accountType: accountOf(c.account_type),
         amount: netAmt,
-        attachmentUrl: c.payout_proof_url || c.receipt_url,
+        attachmentUrl: hasReceipt ? c.receipt_url : hasPayout ? c.payout_proof_url : undefined,
+        attachmentName: hasReceipt
+          ? c.receipt_file_name || 'Claim Receipt'
+          : hasPayout
+          ? 'Payout Proof'
+          : undefined,
+        secondaryAttachmentUrl: hasReceipt && hasPayout ? c.payout_proof_url : undefined,
+        secondaryAttachmentLabel: hasReceipt && hasPayout ? 'Payout Proof' : undefined,
         rawClaim: c,
       });
     }
@@ -724,7 +850,8 @@ export default function LedgerSection({
         personShort: shortPersonName(f.student_name),
         accountType: accountOf(f.account_type),
         amount: Number(f.amount_paid) || 0,
-        attachmentUrl: f.receipt_url,
+        attachmentUrl: f.receipt_url || undefined,
+        attachmentName: f.receipt_file_name || 'Fee Receipt',
         rawFee: f,
       });
     }
@@ -745,7 +872,8 @@ export default function LedgerSection({
         personShort: shortPersonName(g.guest_name),
         accountType: accountOf(g.account_type),
         amount: Number(g.amount_paid) || 0,
-        attachmentUrl: g.receipt_url,
+        attachmentUrl: g.receipt_url || undefined,
+        attachmentName: 'Guest Fee Receipt',
         rawGuest: g,
       });
     }
@@ -1051,6 +1179,7 @@ export default function LedgerSection({
     setEntryDate(todayIso());
     setNotes('');
     setAttachmentFile(null);
+    setRemoveExistingAttachment(false);
     setErrorMsg(null);
     setShowModal(true);
   };
@@ -1066,8 +1195,38 @@ export default function LedgerSection({
     setEntryDate(entry.entry_date);
     setNotes(entry.notes || '');
     setAttachmentFile(null);
+    setRemoveExistingAttachment(false);
     setErrorMsg(null);
     setShowModal(true);
+  };
+
+  const uploadLedgerAttachment = async (file: File): Promise<{ url: string; name: string }> => {
+    if (file.size > MAX_FILE_SIZE_BYTES) {
+      throw new Error('File exceeds 50 MB limit.');
+    }
+    const rawExt = file.name.split('.').pop() || 'pdf';
+    const cleanExt = rawExt.toLowerCase().replace(/[^a-z0-9]/g, '') || 'pdf';
+    const rand = Math.random().toString(36).slice(2, 8);
+    const safePath = `ledger/${Date.now()}-${rand}.${cleanExt}`;
+    const { error: upErr } = await supabase.storage
+      .from('receipts')
+      .upload(safePath, file, { upsert: false, contentType: file.type || undefined });
+    if (!upErr) {
+      const publicUrl = supabase.storage.from('receipts').getPublicUrl(safePath).data.publicUrl;
+      return { url: publicUrl, name: file.name };
+    }
+    if (file.size <= MAX_DATA_URL_FALLBACK_BYTES) {
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.onerror = () => reject(upErr);
+        reader.readAsDataURL(file);
+      });
+      if (dataUrl) {
+        return { url: dataUrl, name: file.name };
+      }
+    }
+    throw new Error(upErr.message || 'Receipt upload failed. Please try a smaller PDF or image.');
   };
 
   const saveLedgerPayloadWithFallback = async (
@@ -1076,6 +1235,17 @@ export default function LedgerSection({
   ) => {
     const noAccountPayload = { ...fullPayload };
     delete noAccountPayload.account_type;
+    const coreWithAttachmentPayload: Record<string, unknown> = {
+      entry_type: fullPayload.entry_type,
+      title: fullPayload.title,
+      category: fullPayload.category,
+      amount: fullPayload.amount,
+      entry_date: fullPayload.entry_date,
+      person_in_charge: fullPayload.person_in_charge,
+      notes: fullPayload.notes,
+      ...(fullPayload.attachment_url !== undefined ? { attachment_url: fullPayload.attachment_url } : {}),
+      ...(fullPayload.attachment_name !== undefined ? { attachment_name: fullPayload.attachment_name } : {}),
+    };
     const corePayload = {
       entry_type: fullPayload.entry_type,
       title: fullPayload.title,
@@ -1085,7 +1255,7 @@ export default function LedgerSection({
       person_in_charge: fullPayload.person_in_charge,
       notes: fullPayload.notes,
     };
-    const candidates = [fullPayload, noAccountPayload, corePayload];
+    const candidates = [fullPayload, noAccountPayload, coreWithAttachmentPayload, corePayload];
     let lastErr: unknown = null;
     for (const payload of candidates) {
       const { error } = editId
@@ -1112,19 +1282,12 @@ export default function LedgerSection({
     }
     setSavingEntry(true);
     try {
-      let attachmentUrl = editingEntry?.attachment_url || '';
-      let attachmentName = editingEntry?.attachment_name || '';
+      let attachmentUrl = removeExistingAttachment ? '' : editingEntry?.attachment_url || '';
+      let attachmentName = removeExistingAttachment ? '' : editingEntry?.attachment_name || '';
       if (attachmentFile) {
-        if (attachmentFile.size > MAX_FILE_SIZE_BYTES) {
-          throw new Error('File exceeds 50 MB limit.');
-        }
-        const ext = attachmentFile.name.split('.').pop() || 'pdf';
-        const safePath = `ledger/${Date.now()}.${ext}`;
-        const { error: upErr } = await supabase.storage.from('receipts').upload(safePath, attachmentFile);
-        if (!upErr) {
-          attachmentUrl = supabase.storage.from('receipts').getPublicUrl(safePath).data.publicUrl;
-          attachmentName = attachmentFile.name;
-        }
+        const uploaded = await uploadLedgerAttachment(attachmentFile);
+        attachmentUrl = uploaded.url;
+        attachmentName = uploaded.name;
       }
       const finalEventName = normalizeScopeName(activityInput);
 
@@ -1144,6 +1307,12 @@ export default function LedgerSection({
 
       if (editingEntry) {
         await saveLedgerPayloadWithFallback(payload, editingEntry.id);
+        const beforeReceipt = editingEntry.attachment_url
+          ? getAttachmentDisplayLabel(editingEntry.attachment_url, editingEntry.attachment_name)
+          : 'None';
+        const afterReceipt = attachmentUrl
+          ? getAttachmentDisplayLabel(attachmentUrl, attachmentName)
+          : 'None';
         const changes = computeFieldChanges([
           { field: 'Title', before: editingEntry.title, after: payload.title },
           { field: 'Type', before: editingEntry.entry_type, after: payload.entry_type },
@@ -1151,6 +1320,7 @@ export default function LedgerSection({
           { field: 'Activity', before: editingEntry.event_name || '', after: payload.event_name },
           { field: 'Amount (RM)', before: Number(editingEntry.amount).toFixed(2), after: num.toFixed(2) },
           { field: 'Date', before: editingEntry.entry_date, after: payload.entry_date },
+          { field: 'Receipt / Proof', before: beforeReceipt, after: afterReceipt },
         ]);
         void recordEditHistory({
           actor: profile,
@@ -1285,6 +1455,133 @@ export default function LedgerSection({
     }
   };
 
+  // --- Inline Row Receipt / Proof Upload, Preview & Remove ---
+  const openAttachmentPreview = (row: UnifiedFinanceRow) => {
+    if (!row.attachmentUrl) return;
+    setPreviewTab('primary');
+    setPreviewAttachment({
+      title: row.title,
+      primaryUrl: row.attachmentUrl,
+      primaryName: getAttachmentDisplayLabel(row.attachmentUrl, row.attachmentName),
+      primaryLabel: row.source === 'CLAIM' ? 'Receipt / Proof' : 'Receipt / Proof',
+      secondaryUrl: row.secondaryAttachmentUrl,
+      secondaryName: row.secondaryAttachmentUrl
+        ? getAttachmentDisplayLabel(row.secondaryAttachmentUrl, row.secondaryAttachmentLabel)
+        : undefined,
+      secondaryLabel: row.secondaryAttachmentLabel,
+      canReplaceRow: canEdit && row.source === 'LEDGER' && row.rawLedger ? row : undefined,
+    });
+  };
+
+  const handleRowAttachmentUpload = async (row: UnifiedFinanceRow, file: File | null) => {
+    if (!file || !canEdit || row.source !== 'LEDGER' || !row.rawLedger) return;
+    const entry = row.rawLedger;
+    setUploadingRowId(row.uid);
+    try {
+      const uploaded = await uploadLedgerAttachment(file);
+      let updateErr: unknown = null;
+      const { error: e1 } = await supabase
+        .from('ledger_entries')
+        .update({ attachment_url: uploaded.url, attachment_name: uploaded.name })
+        .eq('id', entry.id);
+      if (e1) {
+        const { error: e2 } = await supabase
+          .from('ledger_entries')
+          .update({ attachment_url: uploaded.url })
+          .eq('id', entry.id);
+        updateErr = e2 || null;
+      }
+      if (updateErr) {
+        throw updateErr;
+      }
+      void recordEditHistory({
+        actor: profile,
+        category: 'Finance',
+        table: 'ledger_entries',
+        recordId: entry.id,
+        recordTitle: entry.title,
+        changes: computeFieldChanges([
+          {
+            field: 'Receipt / Proof',
+            before: entry.attachment_url
+              ? getAttachmentDisplayLabel(entry.attachment_url, entry.attachment_name)
+              : 'None',
+            after: uploaded.name,
+          },
+        ]),
+      });
+      setPreviewAttachment((prev) =>
+        prev && prev.canReplaceRow?.uid === row.uid
+          ? {
+              ...prev,
+              primaryUrl: uploaded.url,
+              primaryName: uploaded.name,
+              canReplaceRow: {
+                ...row,
+                attachmentUrl: uploaded.url,
+                attachmentName: uploaded.name,
+                rawLedger: {
+                  ...entry,
+                  attachment_url: uploaded.url,
+                  attachment_name: uploaded.name,
+                },
+              },
+            }
+          : prev
+      );
+      onRefresh(`Uploaded receipt for "${entry.title}"`);
+    } catch (err: unknown) {
+      onRefresh(err instanceof Error ? err.message : 'Failed to upload receipt.');
+    } finally {
+      setUploadingRowId(null);
+    }
+  };
+
+  const handleRowAttachmentRemove = async (row: UnifiedFinanceRow) => {
+    if (!canEdit || row.source !== 'LEDGER' || !row.rawLedger) return;
+    const entry = row.rawLedger;
+    setUploadingRowId(row.uid);
+    try {
+      let updateErr: unknown = null;
+      const { error: e1 } = await supabase
+        .from('ledger_entries')
+        .update({ attachment_url: '', attachment_name: '' })
+        .eq('id', entry.id);
+      if (e1) {
+        const { error: e2 } = await supabase
+          .from('ledger_entries')
+          .update({ attachment_url: '' })
+          .eq('id', entry.id);
+        updateErr = e2 || null;
+      }
+      if (updateErr) {
+        throw updateErr;
+      }
+      void recordEditHistory({
+        actor: profile,
+        category: 'Finance',
+        table: 'ledger_entries',
+        recordId: entry.id,
+        recordTitle: entry.title,
+        changes: computeFieldChanges([
+          {
+            field: 'Receipt / Proof',
+            before: entry.attachment_url
+              ? getAttachmentDisplayLabel(entry.attachment_url, entry.attachment_name)
+              : 'None',
+            after: 'None',
+          },
+        ]),
+      });
+      setPreviewAttachment((prev) => (prev && prev.canReplaceRow?.uid === row.uid ? null : prev));
+      onRefresh(`Removed receipt from "${entry.title}"`);
+    } catch (err: unknown) {
+      onRefresh(err instanceof Error ? err.message : 'Failed to remove receipt.');
+    } finally {
+      setUploadingRowId(null);
+    }
+  };
+
   // --- Bottom + Add Row Save ---
   const handleQuickAddSubmit = async () => {
     if (!canEdit || qaSaving) return;
@@ -1299,6 +1596,13 @@ export default function LedgerSection({
 
     setQaSaving(true);
     try {
+      let attachmentUrl = '';
+      let attachmentName = '';
+      if (qaAttachmentFile) {
+        const uploaded = await uploadLedgerAttachment(qaAttachmentFile);
+        attachmentUrl = uploaded.url;
+        attachmentName = uploaded.name;
+      }
       const payload = {
         entry_type: entryTypeNext,
         title: qaTitle.trim(),
@@ -1309,19 +1613,24 @@ export default function LedgerSection({
         entry_date: qaDate || todayIso(),
         person_in_charge: `${profile.full_name} (${profile.matric_no})`,
         notes: '',
+        ...(attachmentUrl ? { attachment_url: attachmentUrl, attachment_name: attachmentName } : {}),
       };
       await saveLedgerPayloadWithFallback(payload);
       void logActivity(
         profile,
         'Finance',
         entryTypeNext === 'IN' ? 'Added Income' : 'Added Expense',
-        `${profile.full_name} (${profile.matric_no}) added "${payload.title}" (${entryTypeNext} RM ${amtNext.toFixed(2)} · ${qaAccount})`
+        `${profile.full_name} (${profile.matric_no}) added "${payload.title}" (${entryTypeNext} RM ${amtNext.toFixed(2)} · ${qaAccount})${attachmentName ? ` with proof "${attachmentName}"` : ''}`
       );
       setQaTitle('');
       setQaIn('');
       setQaOut('');
+      setQaAttachmentFile(null);
+      if (qaFileInputRef.current) qaFileInputRef.current.value = '';
       onRefresh(`Added "${payload.title}" (RM ${formatRM(amtNext)})`);
       setTimeout(() => quickDescRef.current?.focus(), 60);
+    } catch (err: unknown) {
+      onRefresh(err instanceof Error ? err.message : 'Failed to add transaction.');
     } finally {
       setQaSaving(false);
     }
@@ -1453,6 +1762,7 @@ export default function LedgerSection({
         null,
         row2Opening,
         'Bank + Cash',
+        '',
       ],
     ];
 
@@ -1460,6 +1770,11 @@ export default function LedgerSection({
     scRows.forEach((r, idx) => {
       const excelRow = 3 + idx;
       running += r.entryType === 'IN' ? r.amount : -r.amount;
+      const proofCell = r.attachmentUrl
+        ? r.attachmentUrl.startsWith('data:')
+          ? `Attached (${getAttachmentDisplayLabel(r.attachmentUrl, r.attachmentName)})`
+          : r.attachmentUrl
+        : '';
       cashbookRows.push([
         r.date,
         r.title,
@@ -1468,6 +1783,7 @@ export default function LedgerSection({
         r.entryType === 'OUT' ? r.amount : null,
         { f: `F${excelRow - 1}+D${excelRow}-E${excelRow}`, v: running, z: '#,##0.00' },
         r.accountType,
+        proofCell,
       ]);
     });
 
@@ -1475,6 +1791,7 @@ export default function LedgerSection({
     const totalExcelRow = lastTxRow + 1;
     const totalInVal = scRows.filter((r) => r.entryType === 'IN').reduce((s, r) => s + r.amount, 0);
     const totalOutVal = scRows.filter((r) => r.entryType === 'OUT').reduce((s, r) => s + r.amount, 0);
+    const proofCount = scRows.filter((r) => Boolean(r.attachmentUrl)).length;
 
     cashbookRows.push([
       '',
@@ -1486,12 +1803,13 @@ export default function LedgerSection({
         ? { f: `F2+D${totalExcelRow}-E${totalExcelRow}`, v: running, z: '#,##0.00' }
         : { f: 'F2', v: row2Opening, z: '#,##0.00' },
       '',
+      `${proofCount} with proof`,
     ]);
 
     await exportMultiSheetExcel(scopeTitle, [
       {
         name: '1_Finance_Cashbook',
-        headers: ['Date', 'Description', 'Activity', 'Money In (RM)', 'Money Out (RM)', 'Balance (RM)', 'Account'],
+        headers: ['Date', 'Description', 'Activity', 'Money In (RM)', 'Money Out (RM)', 'Balance (RM)', 'Account', 'Receipt / Proof'],
         rows: cashbookRows,
       },
       {
@@ -2176,15 +2494,41 @@ export default function LedgerSection({
 
                   <div className="flex flex-wrap items-center justify-end gap-1.5 pt-1 border-t border-slate-100">
                     {row.attachmentUrl && (
-                      <a
-                        href={row.attachmentUrl}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-emerald-50 text-emerald-700 text-[11px] font-bold"
+                      <button
+                        type="button"
+                        onClick={() => openAttachmentPreview(row)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-emerald-50 text-emerald-700 border border-emerald-200 text-[11px] font-bold cursor-pointer"
                       >
-                        <ExternalLink className="w-3.5 h-3.5" />
-                        <span>Receipt</span>
-                      </a>
+                        {isPdfAttachment(row.attachmentUrl, row.attachmentName) ? (
+                          <FileText className="w-3.5 h-3.5" />
+                        ) : isImageAttachment(row.attachmentUrl, row.attachmentName) ? (
+                          <ImageIcon className="w-3.5 h-3.5" />
+                        ) : (
+                          <Paperclip className="w-3.5 h-3.5" />
+                        )}
+                        <span>{row.secondaryAttachmentUrl ? 'View Proofs (2)' : 'View Proof'}</span>
+                      </button>
+                    )}
+                    {canEdit && row.source === 'LEDGER' && row.rawLedger && (
+                      <label className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 text-[11px] font-bold cursor-pointer">
+                        {uploadingRowId === row.uid ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Upload className="w-3.5 h-3.5" />
+                        )}
+                        <span>{row.attachmentUrl ? 'Replace Proof' : 'Attach Proof'}</span>
+                        <input
+                          type="file"
+                          accept={RECEIPT_FILE_ACCEPT}
+                          disabled={uploadingRowId === row.uid}
+                          onChange={(e) => {
+                            const f = e.target.files?.[0] || null;
+                            e.target.value = '';
+                            if (f) void handleRowAttachmentUpload(row, f);
+                          }}
+                          className="hidden"
+                        />
+                      </label>
                     )}
                     <button
                       type="button"
@@ -2274,7 +2618,7 @@ export default function LedgerSection({
             </div>
           </div>
 
-          {/* 7-Column Crisp Spreadsheet Table (Desktop) */}
+          {/* 8-Column Crisp Spreadsheet Table (Desktop) */}
           <div className="hidden md:block overflow-x-auto max-h-[68vh] overflow-y-auto">
             <table className="w-full text-left border-collapse text-xs">
               <thead className="sticky top-0 z-10">
@@ -2285,7 +2629,8 @@ export default function LedgerSection({
                   <th className="py-2.5 px-3 border-r border-slate-200 dark:border-white/10 text-right w-32">Money In (+)</th>
                   <th className="py-2.5 px-3 border-r border-slate-200 dark:border-white/10 text-right w-32">Money Out (-)</th>
                   <th className="py-2.5 px-3 border-r border-slate-200 dark:border-white/10 text-right w-36">Balance</th>
-                  <th className="py-2.5 px-3 text-right w-28">Actions</th>
+                  <th className="py-2.5 px-3 border-r border-slate-200 dark:border-white/10 w-40">Receipt / Proof</th>
+                  <th className="py-2.5 px-3 text-right w-24">Actions</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-200 dark:divide-white/10">
@@ -2313,6 +2658,9 @@ export default function LedgerSection({
                   </td>
                   <td className="py-2.5 px-3 border-r border-slate-200 dark:border-white/10 text-right font-mono tabular-nums font-extrabold text-slate-900 dark:text-white whitespace-nowrap">
                     RM {formatRM(openingTotal)}
+                  </td>
+                  <td className="py-2.5 px-3 border-r border-slate-200 dark:border-white/10 text-slate-400">
+                    —
                   </td>
                   <td className="py-2.5 px-3 text-right">
                     {canEdit && (
@@ -2628,20 +2976,82 @@ export default function LedgerSection({
                         {row.runningBalance < 0 ? '-' : ''}RM {formatRM(row.runningBalance)}
                       </td>
 
-                      {/* Col 7: Actions */}
+                      {/* Col 7: Receipt / Proof */}
+                      <td className="py-2.5 px-3 border-r border-slate-200 whitespace-nowrap">
+                        {uploadingRowId === row.uid ? (
+                          <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-slate-500">
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            <span>Saving...</span>
+                          </span>
+                        ) : row.attachmentUrl ? (
+                          <div className="inline-flex items-center gap-1 max-w-[155px]">
+                            <button
+                              type="button"
+                              onClick={() => openAttachmentPreview(row)}
+                              className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 text-[11px] font-semibold cursor-pointer min-w-0"
+                              title={`View ${getAttachmentDisplayLabel(row.attachmentUrl, row.attachmentName)}`}
+                            >
+                              {isPdfAttachment(row.attachmentUrl, row.attachmentName) ? (
+                                <FileText className="w-3 h-3 shrink-0 text-rose-600" />
+                              ) : isImageAttachment(row.attachmentUrl, row.attachmentName) ? (
+                                <ImageIcon className="w-3 h-3 shrink-0 text-emerald-700" />
+                              ) : (
+                                <Paperclip className="w-3 h-3 shrink-0 text-slate-600" />
+                              )}
+                              <span className="truncate max-w-[82px]">
+                                {getAttachmentDisplayLabel(row.attachmentUrl, row.attachmentName)}
+                              </span>
+                              {row.secondaryAttachmentUrl && (
+                                <span className="px-1 py-0.2 rounded bg-emerald-600 text-white text-[9px] font-bold shrink-0">
+                                  +1
+                                </span>
+                              )}
+                            </button>
+                            {isLedgerEditable && (
+                              <label
+                                className="p-1 rounded border border-slate-200 bg-white hover:bg-slate-100 text-slate-600 cursor-pointer shrink-0"
+                                title="Replace receipt / proof"
+                              >
+                                <Upload className="w-3 h-3" />
+                                <input
+                                  type="file"
+                                  accept={RECEIPT_FILE_ACCEPT}
+                                  onChange={(e) => {
+                                    const f = e.target.files?.[0] || null;
+                                    e.target.value = '';
+                                    if (f) void handleRowAttachmentUpload(row, f);
+                                  }}
+                                  className="hidden"
+                                />
+                              </label>
+                            )}
+                          </div>
+                        ) : isLedgerEditable ? (
+                          <label
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-dashed border-slate-300 hover:border-emerald-400 hover:bg-emerald-50/60 text-slate-500 hover:text-emerald-700 text-[11px] font-semibold cursor-pointer transition"
+                            title="Optional: Upload receipt or proof (PDF, JPG, PNG)"
+                          >
+                            <Paperclip className="w-3 h-3" />
+                            <span>Attach</span>
+                            <input
+                              type="file"
+                              accept={RECEIPT_FILE_ACCEPT}
+                              onChange={(e) => {
+                                const f = e.target.files?.[0] || null;
+                                e.target.value = '';
+                                if (f) void handleRowAttachmentUpload(row, f);
+                              }}
+                              className="hidden"
+                            />
+                          </label>
+                        ) : (
+                          <span className="text-slate-300">—</span>
+                        )}
+                      </td>
+
+                      {/* Col 8: Actions */}
                       <td className="py-2.5 px-3 text-right whitespace-nowrap">
                         <div className="inline-flex items-center gap-1">
-                          {row.attachmentUrl && (
-                            <a
-                              href={row.attachmentUrl}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="p-1.5 rounded hover:bg-slate-100 text-emerald-700"
-                              title="View Receipt"
-                            >
-                              <ExternalLink className="w-3.5 h-3.5" />
-                            </a>
-                          )}
                           <button
                             type="button"
                             onClick={() =>
@@ -2718,7 +3128,7 @@ export default function LedgerSection({
 
                 {displayedRows.length === 0 && (
                   <tr>
-                    <td colSpan={7} className="py-8 text-center text-slate-400">
+                    <td colSpan={8} className="py-8 text-center text-slate-400">
                       No matching transactions yet. Type into the + Add Row below or import an Excel sheet.
                     </td>
                   </tr>
@@ -2826,6 +3236,40 @@ export default function LedgerSection({
                         <span>{qaAccount}</span>
                       </button>
                     </td>
+                    <td className="py-2 px-2 border-r border-slate-200">
+                      {qaAttachmentFile ? (
+                        <div className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-emerald-50 border border-emerald-200 text-emerald-800 text-[11px] font-semibold max-w-[140px]">
+                          <Paperclip className="w-3 h-3 shrink-0" />
+                          <span className="truncate">{qaAttachmentFile.name}</span>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setQaAttachmentFile(null);
+                              if (qaFileInputRef.current) qaFileInputRef.current.value = '';
+                            }}
+                            className="text-emerald-700 hover:text-rose-600 cursor-pointer shrink-0"
+                            title="Clear attached file"
+                          >
+                            <X className="w-3 h-3" />
+                          </button>
+                        </div>
+                      ) : (
+                        <label
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-dashed border-slate-300 hover:border-emerald-400 hover:bg-white text-slate-500 hover:text-emerald-700 text-[11px] font-semibold cursor-pointer"
+                          title="Optional: Attach receipt or proof (PDF, JPG, PNG)"
+                        >
+                          <Paperclip className="w-3 h-3" />
+                          <span>+ Proof</span>
+                          <input
+                            ref={qaFileInputRef}
+                            type="file"
+                            accept={RECEIPT_FILE_ACCEPT}
+                            onChange={(e) => setQaAttachmentFile(e.target.files?.[0] || null)}
+                            className="hidden"
+                          />
+                        </label>
+                      )}
+                    </td>
                     <td className="py-2 px-2 text-right">
                       <button
                         type="button"
@@ -2861,7 +3305,7 @@ export default function LedgerSection({
                   <td className="py-3 px-3 border-r border-slate-200 text-right font-mono font-extrabold text-slate-900 whitespace-nowrap">
                     {sheetFooterTotals.closing < 0 ? '-' : ''}RM {formatRM(sheetFooterTotals.closing)}
                   </td>
-                  <td className="py-3 px-3" />
+                  <td colSpan={2} className="py-3 px-3" />
                 </tr>
               </tfoot>
             </table>
@@ -3651,14 +4095,89 @@ export default function LedgerSection({
                 </div>
               </div>
 
-              <div>
-                <label className="block font-bold text-slate-700 mb-1">Receipt / Attachment (Optional)</label>
+              <div className="space-y-2">
+                <label className="block font-bold text-slate-700">Receipt / Proof (Optional)</label>
+                {editingEntry?.attachment_url && !removeExistingAttachment && !attachmentFile && (
+                  <div className="flex items-center justify-between gap-2 p-2.5 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-900">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <Paperclip className="w-3.5 h-3.5 shrink-0 text-emerald-700" />
+                      <span className="truncate font-semibold">
+                        {getAttachmentDisplayLabel(editingEntry.attachment_url, editingEntry.attachment_name)}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPreviewTab('primary');
+                          setPreviewAttachment({
+                            title: editingEntry.title,
+                            primaryUrl: editingEntry.attachment_url!,
+                            primaryName: getAttachmentDisplayLabel(
+                              editingEntry.attachment_url,
+                              editingEntry.attachment_name
+                            ),
+                            primaryLabel: 'Receipt / Proof',
+                          });
+                        }}
+                        className="px-2 py-1 rounded bg-white border border-emerald-300 text-emerald-800 font-bold text-[11px] hover:bg-emerald-100 cursor-pointer"
+                      >
+                        View
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setRemoveExistingAttachment(true)}
+                        className="px-2 py-1 rounded bg-rose-50 border border-rose-200 text-rose-700 font-bold text-[11px] hover:bg-rose-100 cursor-pointer"
+                      >
+                        Remove
+                      </button>
+                    </div>
+                  </div>
+                )}
+                {editingEntry?.attachment_url && removeExistingAttachment && !attachmentFile && (
+                  <div className="flex items-center justify-between gap-2 p-2 rounded-lg bg-amber-50 border border-amber-200 text-amber-800 text-[11px] font-semibold">
+                    <span>Existing receipt will be removed when saved.</span>
+                    <button
+                      type="button"
+                      onClick={() => setRemoveExistingAttachment(false)}
+                      className="underline font-bold cursor-pointer"
+                    >
+                      Undo
+                    </button>
+                  </div>
+                )}
+                {attachmentFile && (
+                  <div className="flex items-center justify-between gap-2 p-2 rounded-lg bg-slate-100 border border-slate-200 text-slate-800">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <Paperclip className="w-3.5 h-3.5 shrink-0 text-emerald-700" />
+                      <span className="truncate font-semibold">{attachmentFile.name}</span>
+                      <span className="text-[10px] text-slate-500 shrink-0">
+                        ({formatFileSize(attachmentFile.size)})
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setAttachmentFile(null)}
+                      className="p-1 text-slate-500 hover:text-rose-600 cursor-pointer"
+                      title="Remove selected file"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                )}
                 <input
                   type="file"
-                  accept="image/*,application/pdf"
-                  onChange={(e) => setAttachmentFile(e.target.files?.[0] || null)}
+                  accept={RECEIPT_FILE_ACCEPT}
+                  onChange={(e) => {
+                    const nextFile = e.target.files?.[0] || null;
+                    setAttachmentFile(nextFile);
+                    if (nextFile) setRemoveExistingAttachment(false);
+                  }}
                   className="w-full text-xs text-slate-600 file:mr-2 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:text-xs file:font-bold file:bg-slate-800 file:text-white cursor-pointer"
                 />
+                <p className="text-[11px] text-slate-500">
+                  Optional · Supports PDF, JPG, PNG, WebP, or relevant supporting proof (max 50 MB).
+                </p>
               </div>
 
               {errorMsg && <div className="text-xs text-rose-700 bg-rose-50 p-2 rounded-lg">{errorMsg}</div>}
@@ -3901,6 +4420,159 @@ export default function LedgerSection({
           <option key={opt} value={opt} />
         ))}
       </datalist>
+
+      {/* ===================== RECEIPT / PROOF PREVIEW MODAL ===================== */}
+      <ModalShell
+        open={Boolean(previewAttachment)}
+        onClose={() => setPreviewAttachment(null)}
+        zIndexClass="z-[70]"
+        maxWidthClass="max-w-3xl"
+        ariaLabel={previewAttachment ? `Receipt / Proof — ${previewAttachment.title}` : 'Receipt / Proof Preview'}
+      >
+        {previewAttachment && (() => {
+          const activeUrl =
+            previewTab === 'secondary' && previewAttachment.secondaryUrl
+              ? previewAttachment.secondaryUrl
+              : previewAttachment.primaryUrl;
+          const activeName =
+            previewTab === 'secondary' && previewAttachment.secondaryName
+              ? previewAttachment.secondaryName
+              : previewAttachment.primaryName;
+          const displayHref = previewBlobUrl || activeUrl;
+          const isPdf = isPdfAttachment(activeUrl, activeName);
+          const isImg = isImageAttachment(activeUrl, activeName);
+          const rowForEdit = previewAttachment.canReplaceRow;
+
+          return (
+            <div className="bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 rounded-2xl shadow-2xl border border-slate-200 dark:border-white/10 w-full overflow-hidden flex flex-col max-h-[90vh]">
+              <div className="px-5 py-3.5 border-b border-slate-200 dark:border-white/10 flex items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <div className="text-[11px] font-bold uppercase tracking-wider text-emerald-700 dark:text-emerald-400">
+                    Receipt / Supporting Proof
+                  </div>
+                  <h3 className="text-sm font-extrabold truncate">{previewAttachment.title}</h3>
+                  <div className="text-[11px] text-slate-500 truncate">{activeName}</div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setPreviewAttachment(null)}
+                  className="text-slate-400 hover:text-slate-700 dark:hover:text-white cursor-pointer shrink-0"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              {previewAttachment.secondaryUrl && (
+                <div className="px-5 py-2 border-b border-slate-200 dark:border-white/10 bg-slate-50 dark:bg-slate-950 flex items-center gap-2 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => setPreviewTab('primary')}
+                    className={`px-3 py-1 rounded-lg font-bold cursor-pointer ${
+                      previewTab === 'primary'
+                        ? 'bg-emerald-600 text-white'
+                        : 'bg-white dark:bg-slate-900 text-slate-600 border border-slate-200 dark:border-white/10'
+                    }`}
+                  >
+                    {previewAttachment.primaryLabel}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPreviewTab('secondary')}
+                    className={`px-3 py-1 rounded-lg font-bold cursor-pointer ${
+                      previewTab === 'secondary'
+                        ? 'bg-emerald-600 text-white'
+                        : 'bg-white dark:bg-slate-900 text-slate-600 border border-slate-200 dark:border-white/10'
+                    }`}
+                  >
+                    {previewAttachment.secondaryLabel || 'Payout Proof'}
+                  </button>
+                </div>
+              )}
+
+              <div className="p-4 bg-slate-100 dark:bg-slate-950 flex-1 overflow-auto flex items-center justify-center min-h-[280px]">
+                {isImg ? (
+                  // eslint-disable-next-line @next/next/no-img-element
+                  <img
+                    src={displayHref}
+                    alt={activeName}
+                    className="max-h-[62vh] max-w-full rounded-lg object-contain shadow-sm bg-white"
+                  />
+                ) : isPdf ? (
+                  <iframe
+                    src={displayHref}
+                    title={activeName}
+                    className="w-full h-[62vh] rounded-lg border border-slate-200 bg-white"
+                  />
+                ) : (
+                  <div className="p-6 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-white/10 text-center space-y-3 max-w-sm">
+                    <Paperclip className="w-8 h-8 mx-auto text-emerald-700" />
+                    <div className="text-xs font-bold break-all">{activeName}</div>
+                    <p className="text-[11px] text-slate-500">
+                      Inline preview is unavailable for this file format. Download or open it to inspect.
+                    </p>
+                  </div>
+                )}
+              </div>
+
+              <div className="px-5 py-3 border-t border-slate-200 dark:border-white/10 flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div className="flex flex-wrap items-center gap-2">
+                  {rowForEdit && (
+                    <>
+                      <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 hover:bg-slate-50 text-slate-700 font-bold cursor-pointer">
+                        {uploadingRowId === rowForEdit.uid ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Upload className="w-3.5 h-3.5" />
+                        )}
+                        <span>Replace Proof</span>
+                        <input
+                          type="file"
+                          accept={RECEIPT_FILE_ACCEPT}
+                          disabled={uploadingRowId === rowForEdit.uid}
+                          onChange={(e) => {
+                            const f = e.target.files?.[0] || null;
+                            e.target.value = '';
+                            if (f) void handleRowAttachmentUpload(rowForEdit, f);
+                          }}
+                          className="hidden"
+                        />
+                      </label>
+                      <button
+                        type="button"
+                        disabled={uploadingRowId === rowForEdit.uid}
+                        onClick={() => void handleRowAttachmentRemove(rowForEdit)}
+                        className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 font-bold cursor-pointer disabled:opacity-50"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>Remove</span>
+                      </button>
+                    </>
+                  )}
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <a
+                    href={displayHref}
+                    download={activeName}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 hover:bg-slate-50 text-slate-700 font-bold"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>Download</span>
+                  </a>
+                  <a
+                    href={displayHref}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" />
+                    <span>Open Full</span>
+                  </a>
+                </div>
+              </div>
+            </div>
+          );
+        })()}
+      </ModalShell>
 
       <RecordHistoryModal
         target={historyTarget}
