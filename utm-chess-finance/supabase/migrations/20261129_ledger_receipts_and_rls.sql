@@ -3,6 +3,11 @@
 
 -- 1. Ensure required columns exist on public.ledger_entries
 ALTER TABLE IF EXISTS public.ledger_entries
+  ADD COLUMN IF NOT EXISTS category text DEFAULT '',
+  ADD COLUMN IF NOT EXISTS entry_date date DEFAULT CURRENT_DATE,
+  ADD COLUMN IF NOT EXISTS person_in_charge text DEFAULT '',
+  ADD COLUMN IF NOT EXISTS notes text DEFAULT '',
+  ADD COLUMN IF NOT EXISTS created_at timestamptz DEFAULT now(),
   ADD COLUMN IF NOT EXISTS event_name text DEFAULT 'General Club Fund',
   ADD COLUMN IF NOT EXISTS account_type text DEFAULT 'Bank',
   ADD COLUMN IF NOT EXISTS attachment_url text DEFAULT '',

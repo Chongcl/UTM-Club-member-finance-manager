@@ -1272,53 +1272,13 @@ export default function LedgerSection({
     fullPayload: Record<string, unknown>,
     editId?: string
   ) => {
-    const hasReceiptAttachment = Boolean(String(fullPayload.attachment_url || '').trim());
-
-    const withoutAttachmentName = { ...fullPayload };
-    delete withoutAttachmentName.attachment_name;
-
-    const noAccountPayload = { ...fullPayload };
-    delete noAccountPayload.account_type;
-
-    const withoutAttachmentFields = { ...fullPayload };
-    delete withoutAttachmentFields.attachment_url;
-    delete withoutAttachmentFields.attachment_name;
-
-    const coreWithAttachmentPayload: Record<string, unknown> = {
-      entry_type: fullPayload.entry_type,
-      title: fullPayload.title,
-      category: fullPayload.category,
-      amount: fullPayload.amount,
-      entry_date: fullPayload.entry_date,
-      person_in_charge: fullPayload.person_in_charge,
-      notes: fullPayload.notes,
-      ...(fullPayload.attachment_url !== undefined ? { attachment_url: fullPayload.attachment_url } : {}),
-      ...(fullPayload.attachment_name !== undefined ? { attachment_name: fullPayload.attachment_name } : {}),
-    };
-
-    const corePayload = {
-      entry_type: fullPayload.entry_type,
-      title: fullPayload.title,
-      category: fullPayload.category,
-      amount: fullPayload.amount,
-      entry_date: fullPayload.entry_date,
-      person_in_charge: fullPayload.person_in_charge,
-      notes: fullPayload.notes,
-    };
-
-    const candidates: Record<string, unknown>[] = hasReceiptAttachment
-      ? [fullPayload, withoutAttachmentName, noAccountPayload, coreWithAttachmentPayload]
-      : [
-          fullPayload,
-          withoutAttachmentName,
-          noAccountPayload,
-          withoutAttachmentFields,
-          coreWithAttachmentPayload,
-          corePayload,
-        ];
-
+    // Self-healing save: if Supabase reports a missing column (PGRST204 / 42703),
+    // drop exactly that column and retry, so adding rows works on any schema version.
+    const REQUIRED_COLUMNS = new Set(['entry_type', 'title', 'amount']);
+    const payload: Record<string, unknown> = { ...fullPayload };
     let lastErr: unknown = null;
-    for (const payload of candidates) {
+
+    for (let attempt = 0; attempt < 12; attempt++) {
       const { error } = editId
         ? await supabase.from('ledger_entries').update(payload).eq('id', editId)
         : await supabase.from('ledger_entries').insert(payload);
@@ -1327,11 +1287,22 @@ export default function LedgerSection({
       if (!isSchemaColumnError(error)) {
         throw error;
       }
-    }
-    if (hasReceiptAttachment && isSchemaColumnError(lastErr)) {
-      throw new Error(
-        'The ledger_entries table is missing attachment_url / attachment_name columns in Supabase. Run the SQL migration in Supabase SQL Editor first.'
-      );
+      const text = `${String((error as { message?: unknown }).message || '')} ${String(
+        (error as { details?: unknown }).details || ''
+      )}`;
+      const match =
+        /'([a-zA-Z0-9_]+)' column/.exec(text) ||
+        /column "?(?:[a-zA-Z0-9_]+\.)?([a-zA-Z0-9_]+)"? (?:of relation|does not exist)/.exec(text);
+      const missing = match?.[1];
+      if (!missing || !(missing in payload) || REQUIRED_COLUMNS.has(missing)) {
+        throw error;
+      }
+      if (missing === 'attachment_url' && String(payload.attachment_url || '').trim()) {
+        throw new Error(
+          'Your Supabase ledger_entries table has no attachment_url column, so the receipt cannot be saved. Run the ledger receipts SQL migration, or add the row without a receipt.'
+        );
+      }
+      delete payload[missing];
     }
     throw lastErr;
   };
