@@ -55,7 +55,11 @@ import BudgetModal, { EditableActivity } from '@/components/BudgetModal';
 import { Globe, Link2, Video } from 'lucide-react';
 import EventOperationsModal, { EventModalTab } from '@/components/EventOperationsModal';
 import QrScannerModal from '@/components/QrScannerModal';
-import LedgerSection, { LedgerEntryItem } from '@/components/LedgerSection';
+import LedgerSection, {
+  LedgerEntryItem,
+  normalizeLedgerEntry,
+  normalizeLedgerEntryType,
+} from '@/components/LedgerSection';
 import ActivityLogSection from '@/components/ActivityLogSection';
 import RecordHistoryModal, { HistoryModalTarget } from '@/components/RecordHistoryModal';
 import NotificationBell from '@/components/NotificationBell';
@@ -596,7 +600,9 @@ export default function ClubSyncApp({ initialPublicSnapshot = null }: ClubSyncAp
     } else if (meProfile) {
       setAllMembers([meProfile]);
     }
-    if (lRes.data) setLedgerEntries(lRes.data as LedgerEntryItem[]);
+    if (lRes.data) {
+      setLedgerEntries((lRes.data as Record<string, unknown>[]).map(normalizeLedgerEntry));
+    }
     if (bpRes.data) setBudgetPlanItems(bpRes.data as BudgetPlanItem[]);
     const normalizedLoans = eqLRes.data
       ? (eqLRes.data as Record<string, unknown>[]).map(normalizeEquipmentLoan)
@@ -757,7 +763,9 @@ export default function ClubSyncApp({ initialPublicSnapshot = null }: ClubSyncAp
     if (cRes.data) setClaims(cRes.data as Claim[]);
     if (preRes.data) setPreClaims(preRes.data as PreClaim[]);
     if (bRes.data) setBudgets(bRes.data as Budget[]);
-    if (lRes.data) setLedgerEntries(lRes.data as LedgerEntryItem[]);
+    if (lRes.data) {
+      setLedgerEntries((lRes.data as Record<string, unknown>[]).map(normalizeLedgerEntry));
+    }
   }, [sessionUserId]);
 
   const refreshFinance = useCallback(async () => {
@@ -776,7 +784,9 @@ export default function ClubSyncApp({ initialPublicSnapshot = null }: ClubSyncAp
         : Promise.resolve({ data: null }),
       supabase.from('club_settings_public').select('*').eq('id', 1).maybeSingle(),
     ]);
-    if (lRes.data) setLedgerEntries(lRes.data as LedgerEntryItem[]);
+    if (lRes.data) {
+      setLedgerEntries((lRes.data as Record<string, unknown>[]).map(normalizeLedgerEntry));
+    }
     if (bpRes.data) setBudgetPlanItems(bpRes.data as BudgetPlanItem[]);
     if (fRes.data) setFeePayments(fRes.data as ActivityFeePayment[]);
     if (cRes.data) setClaims(cRes.data as Claim[]);
@@ -1121,7 +1131,11 @@ export default function ClubSyncApp({ initialPublicSnapshot = null }: ClubSyncAp
           if (payload.eventType === 'INSERT') {
             const ctx = realtimeContextRef.current;
             const newRow = (payload.new || {}) as Record<string, unknown>;
-            if (ctx.isAdminOrOwner && newRow.entry_type === 'OUT' && newRow.event_name) {
+            if (
+              ctx.isAdminOrOwner &&
+              normalizeLedgerEntryType(newRow.entry_type) === 'OUT' &&
+              newRow.event_name
+            ) {
               const evClean = String(newRow.event_name).trim().toLowerCase();
               const matched = ctx.budgets.find(
                 (b) => !b.deleted_at && b.event_name.trim().toLowerCase() === evClean

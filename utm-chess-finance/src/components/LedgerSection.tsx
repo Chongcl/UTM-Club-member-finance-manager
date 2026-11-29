@@ -55,6 +55,8 @@ import {
 export interface LedgerEntryItem {
   id: string;
   entry_type: 'IN' | 'OUT';
+  raw_entry_type?: string;
+  raw_account_type?: string;
   title: string;
   category: string;
   event_name?: string;
@@ -167,6 +169,114 @@ const ACTIVITY_PALETTE = [
   'bg-teal-50 text-teal-800 border-teal-200',
   'bg-rose-50 text-rose-800 border-rose-200',
 ];
+
+const ENTRY_TYPE_CANDIDATES: Record<'IN' | 'OUT', string[]> = {
+  IN: [
+    'IN',
+    'Income',
+    'income',
+    'INCOME',
+    'in',
+    'Credit',
+    'credit',
+    'CREDIT',
+    'Inflow',
+    'inflow',
+    'INFLOW',
+    'Deposit',
+    'deposit',
+  ],
+  OUT: [
+    'OUT',
+    'Expense',
+    'expense',
+    'EXPENSE',
+    'out',
+    'Debit',
+    'debit',
+    'DEBIT',
+    'Outflow',
+    'outflow',
+    'OUTFLOW',
+    'Withdrawal',
+    'withdrawal',
+  ],
+};
+
+function inferCounterpartEntryType(val: string, logical: 'IN' | 'OUT'): string | null {
+  const targetLogical: 'IN' | 'OUT' = logical === 'IN' ? 'OUT' : 'IN';
+  const idx = ENTRY_TYPE_CANDIDATES[logical].indexOf(val);
+  if (idx !== -1 && idx < ENTRY_TYPE_CANDIDATES[targetLogical].length) {
+    return ENTRY_TYPE_CANDIDATES[targetLogical][idx];
+  }
+  return null;
+}
+
+const ACCOUNT_TYPE_CANDIDATES: Record<AccountType, string[]> = {
+  Bank: ['Bank', 'bank', 'BANK', 'Online', 'online'],
+  Cash: ['Cash', 'cash', 'CASH'],
+};
+
+function inferCounterpartAccountType(val: string, logical: AccountType): string | null {
+  const targetLogical: AccountType = logical === 'Bank' ? 'Cash' : 'Bank';
+  const idx = ACCOUNT_TYPE_CANDIDATES[logical].indexOf(val);
+  if (idx !== -1 && idx < ACCOUNT_TYPE_CANDIDATES[targetLogical].length) {
+    return ACCOUNT_TYPE_CANDIDATES[targetLogical][idx];
+  }
+  return null;
+}
+
+export function normalizeLedgerEntryType(raw?: unknown): 'IN' | 'OUT' {
+  const s = String(raw ?? '').trim().toLowerCase();
+  if (
+    s === 'in' ||
+    s === 'income' ||
+    s === 'credit' ||
+    s === 'inflow' ||
+    s === 'deposit' ||
+    s === '+' ||
+    s.startsWith('inc') ||
+    s.startsWith('cred')
+  ) {
+    return 'IN';
+  }
+  return 'OUT';
+}
+
+export function normalizeLedgerEntry(raw: Record<string, unknown>): LedgerEntryItem {
+  const rawEntryType = raw.entry_type !== undefined && raw.entry_type !== null ? String(raw.entry_type) : undefined;
+  const rawAccountType =
+    raw.account_type !== undefined && raw.account_type !== null ? String(raw.account_type) : undefined;
+  const normalizedAccount: AccountType =
+    String(rawAccountType || '').trim().toLowerCase() === 'cash' ? 'Cash' : 'Bank';
+  return {
+    ...(raw as unknown as LedgerEntryItem),
+    id: String(raw.id || ''),
+    entry_type: normalizeLedgerEntryType(raw.entry_type),
+    raw_entry_type: rawEntryType,
+    raw_account_type: rawAccountType,
+    title: String(raw.title || ''),
+    category: String(raw.category || ''),
+    event_name: raw.event_name ? String(raw.event_name) : undefined,
+    amount: Number(raw.amount) || 0,
+    account_type: normalizedAccount,
+    entry_date: String(raw.entry_date || ''),
+    notes: String(raw.notes || ''),
+    attachment_url:
+      raw.attachment_url
+        ? String(raw.attachment_url)
+        : raw.receipt_url
+        ? String(raw.receipt_url)
+        : undefined,
+    attachment_name:
+      raw.attachment_name
+        ? String(raw.attachment_name)
+        : raw.receipt_file_name
+        ? String(raw.receipt_file_name)
+        : undefined,
+    created_at: String(raw.created_at || ''),
+  };
+}
 
 const RECEIPT_FILE_ACCEPT =
   'image/*,application/pdf,.pdf,.jpg,.jpeg,.png,.webp,.gif,.heic,.heif,.doc,.docx,.xls,.xlsx';
@@ -607,11 +717,45 @@ export default function LedgerSection({
     droppedCols: Set<string>;
     uuidCols: Set<string>;
     requiredExtraCols: Set<string>;
+    entryTypeMap: Partial<Record<'IN' | 'OUT', string>>;
+    accountTypeMap: Partial<Record<AccountType, string>>;
   }>({
     droppedCols: new Set<string>(),
     uuidCols: new Set<string>(),
     requiredExtraCols: new Set<string>(),
+    entryTypeMap: {},
+    accountTypeMap: {},
   });
+
+  useEffect(() => {
+    const hints = ledgerSchemaHintsRef.current;
+    for (const e of entries) {
+      const rawType = (e.raw_entry_type || '').trim();
+      if (rawType) {
+        const logicalType = normalizeLedgerEntryType(rawType);
+        if (!hints.entryTypeMap[logicalType]) {
+          hints.entryTypeMap[logicalType] = rawType;
+        }
+        const oppositeType: 'IN' | 'OUT' = logicalType === 'IN' ? 'OUT' : 'IN';
+        if (!hints.entryTypeMap[oppositeType]) {
+          const inferred = inferCounterpartEntryType(rawType, logicalType);
+          if (inferred) hints.entryTypeMap[oppositeType] = inferred;
+        }
+      }
+      const rawAcct = (e.raw_account_type || '').trim();
+      if (rawAcct) {
+        const logicalAcct = accountOf(e.account_type);
+        if (!hints.accountTypeMap[logicalAcct]) {
+          hints.accountTypeMap[logicalAcct] = rawAcct;
+        }
+        const oppositeAcct: AccountType = logicalAcct === 'Bank' ? 'Cash' : 'Bank';
+        if (!hints.accountTypeMap[oppositeAcct]) {
+          const inferredAcct = inferCounterpartAccountType(rawAcct, logicalAcct);
+          if (inferredAcct) hints.accountTypeMap[oppositeAcct] = inferredAcct;
+        }
+      }
+    }
+  }, [entries]);
 
   // Bottom + Add Row (always-ready Excel-style row)
   const quickDescRef = useRef<HTMLInputElement | null>(null);
@@ -790,7 +934,8 @@ export default function LedgerSection({
     for (const e of entries) {
       const amt = Number(e.amount) || 0;
       const acct = accountOf(e.account_type);
-      if (e.entry_type === 'IN') {
+      const eType = normalizeLedgerEntryType(e.entry_type);
+      if (eType === 'IN') {
         manualIn += amt;
         if (acct === 'Cash') cashIn += amt;
         else bankIn += amt;
@@ -854,16 +999,17 @@ export default function LedgerSection({
           : '');
       const resolvedUrl = e.attachment_url || e.receipt_url || undefined;
       const resolvedName = e.attachment_name || e.receipt_file_name || undefined;
+      const normEntryType = normalizeLedgerEntryType(e.entry_type);
       raw.push({
         uid: `ledger-${e.id}`,
         recordId: e.id,
         source: 'LEDGER',
         date: e.entry_date || e.created_at?.split('T')[0] || '',
         createdAt: e.created_at || e.entry_date || '',
-        entryType: e.entry_type,
+        entryType: normEntryType,
         eventName: normalizeScopeName(e.event_name),
         budgetId: matchedBudget?.id || null,
-        category: e.category || (e.entry_type === 'IN' ? IN_CATEGORIES[0] : OUT_CATEGORIES[0]),
+        category: e.category || (normEntryType === 'IN' ? IN_CATEGORIES[0] : OUT_CATEGORIES[0]),
         title: e.title,
         personShort: shortPersonName(rawActor),
         accountType: accountOf(e.account_type),
@@ -1258,7 +1404,7 @@ export default function LedgerSection({
 
   const openEditModal = (entry: LedgerEntryItem) => {
     setEditingEntry(entry);
-    setEntryType(entry.entry_type);
+    setEntryType(normalizeLedgerEntryType(entry.entry_type));
     setEntryAccount(accountOf(entry.account_type));
     setTitle(entry.title);
     setCategory(entry.category);
@@ -1400,17 +1546,57 @@ export default function LedgerSection({
       }
     }
 
+    const logicalEntryType: 'IN' | 'OUT' | null =
+      'entry_type' in payload ? normalizeLedgerEntryType(payload.entry_type) : null;
+    if (logicalEntryType && hints.entryTypeMap[logicalEntryType]) {
+      payload.entry_type = hints.entryTypeMap[logicalEntryType];
+    }
+
+    const logicalAccountType: AccountType | null =
+      'account_type' in payload ? accountOf(String(payload.account_type ?? '')) : null;
+    if (logicalAccountType && hints.accountTypeMap[logicalAccountType]) {
+      payload.account_type = hints.accountTypeMap[logicalAccountType];
+    }
+
+    const triedEntryTypes = new Set<string>(
+      'entry_type' in payload && payload.entry_type !== undefined ? [String(payload.entry_type)] : []
+    );
+    const triedAccountTypes = new Set<string>(
+      'account_type' in payload && payload.account_type !== undefined ? [String(payload.account_type)] : []
+    );
+    const triedCategoryFallbacks = new Set<string>(
+      'category' in payload && payload.category !== undefined ? [String(payload.category)] : []
+    );
+
     const filledNotNullCols = new Set<string>();
     let lastErr: unknown = null;
 
-    for (let attempt = 0; attempt < 16; attempt++) {
+    for (let attempt = 0; attempt < 30; attempt++) {
       if (editId && Object.keys(payload).length === 0) {
         return;
       }
       const { error } = editId
         ? await supabase.from('ledger_entries').update(payload).eq('id', editId)
         : await supabase.from('ledger_entries').insert(payload);
-      if (!error) return;
+      if (!error) {
+        if (logicalEntryType && typeof payload.entry_type === 'string') {
+          hints.entryTypeMap[logicalEntryType] = payload.entry_type;
+          const opp: 'IN' | 'OUT' = logicalEntryType === 'IN' ? 'OUT' : 'IN';
+          if (!hints.entryTypeMap[opp]) {
+            const inferred = inferCounterpartEntryType(payload.entry_type, logicalEntryType);
+            if (inferred) hints.entryTypeMap[opp] = inferred;
+          }
+        }
+        if (logicalAccountType && typeof payload.account_type === 'string') {
+          hints.accountTypeMap[logicalAccountType] = payload.account_type;
+          const oppAcct: AccountType = logicalAccountType === 'Bank' ? 'Cash' : 'Bank';
+          if (!hints.accountTypeMap[oppAcct]) {
+            const inferredAcct = inferCounterpartAccountType(payload.account_type, logicalAccountType);
+            if (inferredAcct) hints.accountTypeMap[oppAcct] = inferredAcct;
+          }
+        }
+        return;
+      }
       lastErr = error;
 
       const eObj = error as { code?: unknown; message?: unknown; details?: unknown };
@@ -1464,6 +1650,9 @@ export default function LedgerSection({
         filledNotNullCols.add(col);
         if (!editId) hints.requiredExtraCols.add(col);
         payload[col] = resolveFallbackValue(col);
+        if (col === 'entry_type' && logicalEntryType === null && payload.entry_type) {
+          triedEntryTypes.add(String(payload.entry_type));
+        }
         continue;
       }
 
@@ -1485,7 +1674,44 @@ export default function LedgerSection({
         if (coerced) continue;
       }
 
-      // Non-schema error (e.g. RLS 42501, check constraint 23514, network) -> surface immediately
+      // 4) CHECK constraint violation (23514) -> adapt entry_type / account_type / category to DB constraint
+      if (code === '23514' || /violates check constraint/i.test(text)) {
+        const lowerText = text.toLowerCase();
+        if (lowerText.includes('entry_type') && ('entry_type' in payload || logicalEntryType)) {
+          const targetLogical = logicalEntryType || normalizeLedgerEntryType(payload.entry_type);
+          const nextCandidate = ENTRY_TYPE_CANDIDATES[targetLogical].find(
+            (cand) => !triedEntryTypes.has(cand)
+          );
+          if (nextCandidate) {
+            triedEntryTypes.add(nextCandidate);
+            payload.entry_type = nextCandidate;
+            continue;
+          }
+        }
+        if (lowerText.includes('account_type') && ('account_type' in payload || logicalAccountType)) {
+          const targetAcct = logicalAccountType || accountOf(String(payload.account_type ?? ''));
+          const nextAcct = ACCOUNT_TYPE_CANDIDATES[targetAcct].find(
+            (cand) => !triedAccountTypes.has(cand)
+          );
+          if (nextAcct) {
+            triedAccountTypes.add(nextAcct);
+            payload.account_type = nextAcct;
+            continue;
+          }
+        }
+        if (lowerText.includes('category') && 'category' in payload) {
+          const nextCat = ['Other', 'General', 'Club'].find(
+            (cand) => !triedCategoryFallbacks.has(cand)
+          );
+          if (nextCat) {
+            triedCategoryFallbacks.add(nextCat);
+            payload.category = nextCat;
+            continue;
+          }
+        }
+      }
+
+      // Non-recoverable error (e.g. RLS 42501, network) -> surface immediately
       throw error;
     }
     throw lastErr;
@@ -1653,6 +1879,7 @@ export default function LedgerSection({
   const handleToggleAccountType = async (row: UnifiedFinanceRow) => {
     if (!canEdit) return;
     const nextAcct: AccountType = row.accountType === 'Bank' ? 'Cash' : 'Bank';
+    setSheetError(null);
     setBusyRowId(row.uid);
     try {
       const table =
@@ -1663,13 +1890,17 @@ export default function LedgerSection({
           : row.source === 'GUEST_FEE'
           ? 'public_guest_registrations'
           : 'ledger_entries';
-      const { error } = await supabase
-        .from(table)
-        .update({ account_type: nextAcct })
-        .eq('id', row.recordId);
-      if (error) {
-        onRefresh('Run the Simple Finance SQL migration in Supabase to save Bank/Cash tag.');
-        return;
+      if (row.source === 'LEDGER') {
+        await saveLedgerPayloadWithFallback({ account_type: nextAcct }, row.recordId);
+      } else {
+        const { error } = await supabase
+          .from(table)
+          .update({ account_type: nextAcct })
+          .eq('id', row.recordId);
+        if (error) {
+          onRefresh('Run the Simple Finance SQL migration in Supabase to save Bank/Cash tag.');
+          return;
+        }
       }
       void recordEditHistory({
         actor: profile,
@@ -1685,6 +1916,10 @@ export default function LedgerSection({
         changes: computeFieldChanges([{ field: 'Account', before: row.accountType, after: nextAcct }]),
       });
       onRefresh(`Switched "${row.title}" to ${nextAcct}`);
+    } catch (err: unknown) {
+      const msg = extractSupabaseErrorMessage(err, 'Could not update account tag.');
+      setSheetError(msg);
+      onRefresh(msg);
     } finally {
       setBusyRowId(null);
     }
