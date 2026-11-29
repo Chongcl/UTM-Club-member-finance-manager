@@ -233,6 +233,44 @@ function dataUrlToBlobUrl(dataUrl: string): string | null {
   }
 }
 
+function isSchemaColumnError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const e = err as { code?: unknown; message?: unknown; details?: unknown };
+  const code = String(e.code || '');
+  const text = `${String(e.message || '')} ${String(e.details || '')}`.toLowerCase();
+  return (
+    code === 'PGRST204' ||
+    code === '42703' ||
+    text.includes('schema cache') ||
+    (text.includes('column') && (text.includes('does not exist') || text.includes('could not find')))
+  );
+}
+
+function extractSupabaseErrorMessage(err: unknown, fallback: string): string {
+  if (err instanceof Error && err.message.trim()) {
+    return err.message.trim();
+  }
+  if (err && typeof err === 'object') {
+    const e = err as { message?: unknown; details?: unknown; hint?: unknown; code?: unknown };
+    const code = String(e.code || '').trim();
+    const rawMsg = String(e.message || '').trim();
+    const details = String(e.details || '').trim();
+    const hint = String(e.hint || '').trim();
+    if (
+      code === '42501' ||
+      rawMsg.toLowerCase().includes('row-level security') ||
+      rawMsg.toLowerCase().includes('permission denied')
+    ) {
+      return 'Permission blocked by Supabase RLS on ledger_entries (42501). Run the ledger_entries RLS SQL migration in Supabase SQL Editor.';
+    }
+    const parts = [rawMsg, details, hint].filter(Boolean);
+    if (parts.length > 0) {
+      return code ? `${parts.join(' — ')} (${code})` : parts.join(' — ');
+    }
+  }
+  return fallback;
+}
+
 function todayIso(): string {
   return new Date().toISOString().split('T')[0];
 }
@@ -586,6 +624,7 @@ export default function LedgerSection({
   const [removeExistingAttachment, setRemoveExistingAttachment] = useState(false);
   const [savingEntry, setSavingEntry] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [sheetError, setSheetError] = useState<string | null>(null);
   const [uploadingRowId, setUploadingRowId] = useState<string | null>(null);
 
   // Receipt / Proof Preview Modal
@@ -1233,8 +1272,18 @@ export default function LedgerSection({
     fullPayload: Record<string, unknown>,
     editId?: string
   ) => {
+    const hasReceiptAttachment = Boolean(String(fullPayload.attachment_url || '').trim());
+
+    const withoutAttachmentName = { ...fullPayload };
+    delete withoutAttachmentName.attachment_name;
+
     const noAccountPayload = { ...fullPayload };
     delete noAccountPayload.account_type;
+
+    const withoutAttachmentFields = { ...fullPayload };
+    delete withoutAttachmentFields.attachment_url;
+    delete withoutAttachmentFields.attachment_name;
+
     const coreWithAttachmentPayload: Record<string, unknown> = {
       entry_type: fullPayload.entry_type,
       title: fullPayload.title,
@@ -1246,6 +1295,7 @@ export default function LedgerSection({
       ...(fullPayload.attachment_url !== undefined ? { attachment_url: fullPayload.attachment_url } : {}),
       ...(fullPayload.attachment_name !== undefined ? { attachment_name: fullPayload.attachment_name } : {}),
     };
+
     const corePayload = {
       entry_type: fullPayload.entry_type,
       title: fullPayload.title,
@@ -1255,7 +1305,18 @@ export default function LedgerSection({
       person_in_charge: fullPayload.person_in_charge,
       notes: fullPayload.notes,
     };
-    const candidates = [fullPayload, noAccountPayload, coreWithAttachmentPayload, corePayload];
+
+    const candidates: Record<string, unknown>[] = hasReceiptAttachment
+      ? [fullPayload, withoutAttachmentName, noAccountPayload, coreWithAttachmentPayload]
+      : [
+          fullPayload,
+          withoutAttachmentName,
+          noAccountPayload,
+          withoutAttachmentFields,
+          coreWithAttachmentPayload,
+          corePayload,
+        ];
+
     let lastErr: unknown = null;
     for (const payload of candidates) {
       const { error } = editId
@@ -1263,6 +1324,14 @@ export default function LedgerSection({
         : await supabase.from('ledger_entries').insert(payload);
       if (!error) return;
       lastErr = error;
+      if (!isSchemaColumnError(error)) {
+        throw error;
+      }
+    }
+    if (hasReceiptAttachment && isSchemaColumnError(lastErr)) {
+      throw new Error(
+        'The ledger_entries table is missing attachment_url / attachment_name columns in Supabase. Run the SQL migration in Supabase SQL Editor first.'
+      );
     }
     throw lastErr;
   };
@@ -1291,7 +1360,18 @@ export default function LedgerSection({
       }
       const finalEventName = normalizeScopeName(activityInput);
 
-      const payload = {
+      const includeAttachmentFields = Boolean(editingEntry || attachmentUrl);
+      const payload: Record<string, unknown> & {
+        entry_type: 'IN' | 'OUT';
+        title: string;
+        category: string;
+        event_name: string;
+        amount: number;
+        account_type: AccountType;
+        entry_date: string;
+        person_in_charge: string;
+        notes: string;
+      } = {
         entry_type: entryType,
         title: title.trim(),
         category,
@@ -1301,8 +1381,9 @@ export default function LedgerSection({
         entry_date: entryDate,
         person_in_charge: `${profile.full_name} (${profile.matric_no})`,
         notes: notes.trim(),
-        attachment_url: attachmentUrl,
-        attachment_name: attachmentName,
+        ...(includeAttachmentFields
+          ? { attachment_url: attachmentUrl, attachment_name: attachmentName }
+          : {}),
       };
 
       if (editingEntry) {
@@ -1341,9 +1422,10 @@ export default function LedgerSection({
         );
         onRefresh(`${entryType === 'IN' ? 'Added Income' : 'Added Expense'}: RM ${formatRM(num)}`);
       }
+      setSheetError(null);
       setShowModal(false);
     } catch (err: unknown) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to save record.');
+      setErrorMsg(extractSupabaseErrorMessage(err, 'Failed to save record.'));
     } finally {
       setSavingEntry(false);
     }
@@ -1397,6 +1479,7 @@ export default function LedgerSection({
       notes: entry.notes || '',
     };
 
+    setSheetError(null);
     setBusyRowId(row.uid);
     try {
       await saveLedgerPayloadWithFallback(nextFull, entry.id);
@@ -1409,6 +1492,10 @@ export default function LedgerSection({
         changes: computeFieldChanges(pairs),
       });
       onRefresh(`Saved "${nextFull.title}"`);
+    } catch (err: unknown) {
+      const msg = extractSupabaseErrorMessage(err, 'Failed to update transaction.');
+      setSheetError(msg);
+      onRefresh(msg);
     } finally {
       setBusyRowId(null);
     }
@@ -1476,6 +1563,7 @@ export default function LedgerSection({
   const handleRowAttachmentUpload = async (row: UnifiedFinanceRow, file: File | null) => {
     if (!file || !canEdit || row.source !== 'LEDGER' || !row.rawLedger) return;
     const entry = row.rawLedger;
+    setSheetError(null);
     setUploadingRowId(row.uid);
     try {
       const uploaded = await uploadLedgerAttachment(file);
@@ -1485,11 +1573,15 @@ export default function LedgerSection({
         .update({ attachment_url: uploaded.url, attachment_name: uploaded.name })
         .eq('id', entry.id);
       if (e1) {
-        const { error: e2 } = await supabase
-          .from('ledger_entries')
-          .update({ attachment_url: uploaded.url })
-          .eq('id', entry.id);
-        updateErr = e2 || null;
+        if (isSchemaColumnError(e1)) {
+          const { error: e2 } = await supabase
+            .from('ledger_entries')
+            .update({ attachment_url: uploaded.url })
+            .eq('id', entry.id);
+          updateErr = e2 || null;
+        } else {
+          updateErr = e1;
+        }
       }
       if (updateErr) {
         throw updateErr;
@@ -1531,7 +1623,9 @@ export default function LedgerSection({
       );
       onRefresh(`Uploaded receipt for "${entry.title}"`);
     } catch (err: unknown) {
-      onRefresh(err instanceof Error ? err.message : 'Failed to upload receipt.');
+      const msg = extractSupabaseErrorMessage(err, 'Failed to upload receipt.');
+      setSheetError(msg);
+      onRefresh(msg);
     } finally {
       setUploadingRowId(null);
     }
@@ -1540,6 +1634,7 @@ export default function LedgerSection({
   const handleRowAttachmentRemove = async (row: UnifiedFinanceRow) => {
     if (!canEdit || row.source !== 'LEDGER' || !row.rawLedger) return;
     const entry = row.rawLedger;
+    setSheetError(null);
     setUploadingRowId(row.uid);
     try {
       let updateErr: unknown = null;
@@ -1548,11 +1643,15 @@ export default function LedgerSection({
         .update({ attachment_url: '', attachment_name: '' })
         .eq('id', entry.id);
       if (e1) {
-        const { error: e2 } = await supabase
-          .from('ledger_entries')
-          .update({ attachment_url: '' })
-          .eq('id', entry.id);
-        updateErr = e2 || null;
+        if (isSchemaColumnError(e1)) {
+          const { error: e2 } = await supabase
+            .from('ledger_entries')
+            .update({ attachment_url: '' })
+            .eq('id', entry.id);
+          updateErr = e2 || null;
+        } else {
+          updateErr = e1;
+        }
       }
       if (updateErr) {
         throw updateErr;
@@ -1576,7 +1675,9 @@ export default function LedgerSection({
       setPreviewAttachment((prev) => (prev && prev.canReplaceRow?.uid === row.uid ? null : prev));
       onRefresh(`Removed receipt from "${entry.title}"`);
     } catch (err: unknown) {
-      onRefresh(err instanceof Error ? err.message : 'Failed to remove receipt.');
+      const msg = extractSupabaseErrorMessage(err, 'Failed to remove receipt.');
+      setSheetError(msg);
+      onRefresh(msg);
     } finally {
       setUploadingRowId(null);
     }
@@ -1594,6 +1695,7 @@ export default function LedgerSection({
     const entryTypeNext: 'IN' | 'OUT' = hasIn ? 'IN' : 'OUT';
     const amtNext = hasIn ? inVal : outVal;
 
+    setSheetError(null);
     setQaSaving(true);
     try {
       let attachmentUrl = '';
@@ -1630,7 +1732,9 @@ export default function LedgerSection({
       onRefresh(`Added "${payload.title}" (RM ${formatRM(amtNext)})`);
       setTimeout(() => quickDescRef.current?.focus(), 60);
     } catch (err: unknown) {
-      onRefresh(err instanceof Error ? err.message : 'Failed to add transaction.');
+      const msg = extractSupabaseErrorMessage(err, 'Failed to add transaction.');
+      setSheetError(msg);
+      onRefresh(msg);
     } finally {
       setQaSaving(false);
     }
@@ -2380,6 +2484,23 @@ export default function LedgerSection({
               </button>
             </div>
           </div>
+
+          {sheetError && (
+            <div className="mx-4 mt-3 px-3.5 py-2.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs flex items-start justify-between gap-3">
+              <div className="flex items-start gap-2 min-w-0">
+                <AlertTriangle className="w-4 h-4 shrink-0 text-rose-600 mt-0.5" />
+                <span className="font-semibold break-words">{sheetError}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSheetError(null)}
+                className="text-rose-500 hover:text-rose-800 cursor-pointer shrink-0"
+                title="Dismiss error"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          )}
 
           {/* Mobile Stacked Transaction Cards (< 768px) */}
           <div className="md:hidden divide-y divide-slate-200">
