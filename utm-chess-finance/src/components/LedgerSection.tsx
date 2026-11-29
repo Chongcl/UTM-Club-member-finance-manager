@@ -61,10 +61,16 @@ export interface LedgerEntryItem {
   amount: number;
   account_type?: AccountType;
   entry_date: string;
-  person_in_charge: string;
+  person_in_charge?: string;
+  recorded_by?: string;
+  recorded_by_name?: string;
+  created_by?: string;
+  user_id?: string;
   notes: string;
   attachment_url?: string;
   attachment_name?: string;
+  receipt_url?: string;
+  receipt_file_name?: string;
   deleted_at?: string | null;
   deleted_by?: string | null;
   created_at: string;
@@ -290,6 +296,12 @@ function shortPersonName(raw?: string | null): string {
   const s = (raw || '').trim();
   if (!s) return 'Club';
   return s.split('(')[0].trim() || s;
+}
+
+function isUuidString(val?: string | null): boolean {
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+    String(val || '').trim()
+  );
 }
 
 function isGeneralEventName(name?: string | null): boolean {
@@ -590,6 +602,17 @@ export default function LedgerSection({
   const [cellDraft, setCellDraft] = useState<string>('');
   const [busyRowId, setBusyRowId] = useState<string | null>(null);
 
+  // Session schema-adaptation hints so ledger saves succeed in 1 round-trip
+  const ledgerSchemaHintsRef = useRef<{
+    droppedCols: Set<string>;
+    uuidCols: Set<string>;
+    requiredExtraCols: Set<string>;
+  }>({
+    droppedCols: new Set<string>(),
+    uuidCols: new Set<string>(),
+    requiredExtraCols: new Set<string>(),
+  });
+
   // Bottom + Add Row (always-ready Excel-style row)
   const quickDescRef = useRef<HTMLInputElement | null>(null);
   const qaFileInputRef = useRef<HTMLInputElement | null>(null);
@@ -821,6 +844,16 @@ export default function LedgerSection({
       const matchedBudget = budgets.find(
         (b) => b.event_name.trim().toLowerCase() === (e.event_name || '').trim().toLowerCase()
       );
+      const rawActor =
+        e.person_in_charge ||
+        e.recorded_by_name ||
+        (e.recorded_by && !isUuidString(e.recorded_by)
+          ? e.recorded_by
+          : e.recorded_by === profile.id
+          ? profile.full_name
+          : '');
+      const resolvedUrl = e.attachment_url || e.receipt_url || undefined;
+      const resolvedName = e.attachment_name || e.receipt_file_name || undefined;
       raw.push({
         uid: `ledger-${e.id}`,
         recordId: e.id,
@@ -832,11 +865,11 @@ export default function LedgerSection({
         budgetId: matchedBudget?.id || null,
         category: e.category || (e.entry_type === 'IN' ? IN_CATEGORIES[0] : OUT_CATEGORIES[0]),
         title: e.title,
-        personShort: shortPersonName(e.person_in_charge),
+        personShort: shortPersonName(rawActor),
         accountType: accountOf(e.account_type),
         amount: Number(e.amount) || 0,
-        attachmentUrl: e.attachment_url || undefined,
-        attachmentName: e.attachment_name || undefined,
+        attachmentUrl: resolvedUrl,
+        attachmentName: resolvedName,
         rawLedger: e,
       });
     }
@@ -1272,37 +1305,188 @@ export default function LedgerSection({
     fullPayload: Record<string, unknown>,
     editId?: string
   ) => {
-    // Self-healing save: if Supabase reports a missing column (PGRST204 / 42703),
-    // drop exactly that column and retry, so adding rows works on any schema version.
+    // Self-healing save: handles missing columns (PGRST204 / 42703), NOT NULL violations (23502),
+    // and UUID column type mismatches (22P02) so adding/updating works across any schema version.
     const REQUIRED_COLUMNS = new Set(['entry_type', 'title', 'amount']);
+    const ACTOR_KEY_CANDIDATES = [
+      'recorded_by',
+      'created_by',
+      'user_id',
+      'person_in_charge',
+      'added_by',
+      'author',
+      'submitted_by',
+      'updated_by',
+    ];
+    const actorLabel = `${profile.full_name} (${profile.matric_no})`;
+    const hints = ledgerSchemaHintsRef.current;
+
     const payload: Record<string, unknown> = { ...fullPayload };
+    if (!editId && !('recorded_by' in payload) && !hints.droppedCols.has('recorded_by')) {
+      payload.recorded_by = hints.uuidCols.has('recorded_by') ? profile.id : actorLabel;
+    }
+
+    const resolveFallbackValue = (col: string): unknown => {
+      if (hints.uuidCols.has(col)) return profile.id;
+      if (col === 'recorded_by') return actorLabel;
+      if (
+        col === 'recorded_by_name' ||
+        col === 'created_by_name' ||
+        col === 'person_in_charge' ||
+        col === 'added_by' ||
+        col === 'author' ||
+        col === 'submitted_by'
+      ) {
+        return actorLabel;
+      }
+      if (
+        col === 'user_id' ||
+        col === 'created_by' ||
+        col === 'recorded_by_id' ||
+        col === 'actor_id' ||
+        col === 'member_id' ||
+        col === 'profile_id' ||
+        col.endsWith('_id')
+      ) {
+        return profile.id;
+      }
+      if (col === 'recorded_by_email' || col === 'email') return profile.email || '';
+      if (col === 'matric_no' || col === 'recorded_by_matric') return profile.matric_no || '';
+      if (col === 'type' || col === 'transaction_type' || col === 'flow_type') {
+        return fullPayload.entry_type || 'OUT';
+      }
+      if (col === 'date' || col === 'transaction_date' || col === 'txn_date' || col === 'entry_date') {
+        return fullPayload.entry_date || todayIso();
+      }
+      if (col === 'description' || col === 'details' || col === 'remarks' || col === 'memo' || col === 'notes') {
+        return String(fullPayload.notes || fullPayload.title || '');
+      }
+      if (col === 'event_name' || col === 'activity' || col === 'activity_name' || col === 'event') {
+        return String(fullPayload.event_name || 'General Club Fund');
+      }
+      if (col === 'account_type' || col === 'account' || col === 'payment_method') {
+        return String(fullPayload.account_type || 'Bank');
+      }
+      if (col === 'category') {
+        return String(
+          fullPayload.category || (fullPayload.entry_type === 'IN' ? IN_CATEGORIES[0] : OUT_CATEGORIES[0])
+        );
+      }
+      if (col === 'attachment_url' || col === 'receipt_url' || col === 'proof_url') {
+        return String(fullPayload.attachment_url || fullPayload.receipt_url || '');
+      }
+      if (col === 'attachment_name' || col === 'receipt_file_name' || col === 'proof_name') {
+        return String(fullPayload.attachment_name || fullPayload.receipt_file_name || '');
+      }
+      return '';
+    };
+
+    // Apply cached hints from prior calls this session so saves need only 1 round-trip
+    for (const col of hints.droppedCols) {
+      if (col !== 'attachment_url') {
+        delete payload[col];
+      }
+    }
+    for (const col of hints.uuidCols) {
+      if (col in payload && !isUuidString(String(payload[col] ?? ''))) {
+        payload[col] = profile.id;
+      }
+    }
+    if (!editId) {
+      for (const col of hints.requiredExtraCols) {
+        if (!(col in payload) && !hints.droppedCols.has(col)) {
+          payload[col] = resolveFallbackValue(col);
+        }
+      }
+    }
+
+    const filledNotNullCols = new Set<string>();
     let lastErr: unknown = null;
 
-    for (let attempt = 0; attempt < 12; attempt++) {
+    for (let attempt = 0; attempt < 16; attempt++) {
+      if (editId && Object.keys(payload).length === 0) {
+        return;
+      }
       const { error } = editId
         ? await supabase.from('ledger_entries').update(payload).eq('id', editId)
         : await supabase.from('ledger_entries').insert(payload);
       if (!error) return;
       lastErr = error;
-      if (!isSchemaColumnError(error)) {
-        throw error;
+
+      const eObj = error as { code?: unknown; message?: unknown; details?: unknown };
+      const code = String(eObj.code || '');
+      const text = `${String(eObj.message || '')} ${String(eObj.details || '')}`;
+
+      // 1) Missing column (PGRST204 / 42703) -> drop or alias it
+      if (isSchemaColumnError(error)) {
+        const match =
+          /'([a-zA-Z0-9_]+)' column/.exec(text) ||
+          /column "?(?:[a-zA-Z0-9_]+\.)?([a-zA-Z0-9_]+)"? (?:of relation|does not exist)/.exec(text);
+        const missing = match?.[1];
+        if (!missing || !(missing in payload) || REQUIRED_COLUMNS.has(missing)) {
+          throw error;
+        }
+        if (missing === 'attachment_url') {
+          const hasNonEmptyUrl = Boolean(String(payload.attachment_url || '').trim());
+          if (!hints.droppedCols.has('receipt_url') && !('receipt_url' in payload)) {
+            payload.receipt_url = payload.attachment_url;
+            if ('attachment_name' in payload && !hints.droppedCols.has('receipt_file_name')) {
+              payload.receipt_file_name = payload.attachment_name;
+              delete payload.attachment_name;
+            }
+            delete payload.attachment_url;
+            hints.droppedCols.add('attachment_url');
+            continue;
+          }
+          if (hasNonEmptyUrl) {
+            throw new Error(
+              'Your Supabase ledger_entries table has no attachment_url or receipt_url column, so the receipt cannot be saved. Run the ledger receipts SQL migration, or save without a receipt.'
+            );
+          }
+        }
+        if (missing === 'receipt_url' && String(payload.receipt_url || '').trim()) {
+          throw new Error(
+            'Your Supabase ledger_entries table has no attachment_url or receipt_url column, so the receipt cannot be saved. Run the ledger receipts SQL migration, or save without a receipt.'
+          );
+        }
+        hints.droppedCols.add(missing);
+        delete payload[missing];
+        continue;
       }
-      const text = `${String((error as { message?: unknown }).message || '')} ${String(
-        (error as { details?: unknown }).details || ''
-      )}`;
-      const match =
-        /'([a-zA-Z0-9_]+)' column/.exec(text) ||
-        /column "?(?:[a-zA-Z0-9_]+\.)?([a-zA-Z0-9_]+)"? (?:of relation|does not exist)/.exec(text);
-      const missing = match?.[1];
-      if (!missing || !(missing in payload) || REQUIRED_COLUMNS.has(missing)) {
-        throw error;
+
+      // 2) NOT NULL constraint (23502) -> auto-fill from signed-in account / row fields
+      if (code === '23502' || /null value in column/i.test(text)) {
+        const match = /null value in column "([a-zA-Z0-9_]+)"/i.exec(text);
+        const col = match?.[1];
+        if (!col || filledNotNullCols.has(col)) {
+          throw error;
+        }
+        filledNotNullCols.add(col);
+        if (!editId) hints.requiredExtraCols.add(col);
+        payload[col] = resolveFallbackValue(col);
+        continue;
       }
-      if (missing === 'attachment_url' && String(payload.attachment_url || '').trim()) {
-        throw new Error(
-          'Your Supabase ledger_entries table has no attachment_url column, so the receipt cannot be saved. Run the ledger receipts SQL migration, or add the row without a receipt.'
-        );
+
+      // 3) Invalid UUID input (22P02) -> coerce actor/id string field to profile.id UUID
+      if (code === '22P02' && /uuid/i.test(text)) {
+        const quotedMatch = /invalid input syntax for type uuid:\s*"([^"]+)"/i.exec(text);
+        const badVal = quotedMatch?.[1];
+        let coerced = false;
+        for (const key of Object.keys(payload)) {
+          const valStr = String(payload[key] ?? '');
+          const matchesBadVal = badVal ? valStr === badVal : ACTOR_KEY_CANDIDATES.includes(key);
+          if (matchesBadVal && !isUuidString(valStr)) {
+            hints.uuidCols.add(key);
+            payload[key] = profile.id;
+            coerced = true;
+            break;
+          }
+        }
+        if (coerced) continue;
       }
-      delete payload[missing];
+
+      // Non-schema error (e.g. RLS 42501, check constraint 23514, network) -> surface immediately
+      throw error;
     }
     throw lastErr;
   };
@@ -1322,14 +1506,17 @@ export default function LedgerSection({
     }
     setSavingEntry(true);
     try {
-      let attachmentUrl = removeExistingAttachment ? '' : editingEntry?.attachment_url || '';
-      let attachmentName = removeExistingAttachment ? '' : editingEntry?.attachment_name || '';
+      const prevUrl = editingEntry?.attachment_url || editingEntry?.receipt_url || '';
+      const prevName = editingEntry?.attachment_name || editingEntry?.receipt_file_name || '';
+      let attachmentUrl = removeExistingAttachment ? '' : prevUrl;
+      let attachmentName = removeExistingAttachment ? '' : prevName;
       if (attachmentFile) {
         const uploaded = await uploadLedgerAttachment(attachmentFile);
         attachmentUrl = uploaded.url;
         attachmentName = uploaded.name;
       }
       const finalEventName = normalizeScopeName(activityInput);
+      const actorLabel = `${profile.full_name} (${profile.matric_no})`;
 
       const includeAttachmentFields = Boolean(editingEntry || attachmentUrl);
       const payload: Record<string, unknown> & {
@@ -1350,7 +1537,8 @@ export default function LedgerSection({
         amount: num,
         account_type: entryAccount,
         entry_date: entryDate,
-        person_in_charge: `${profile.full_name} (${profile.matric_no})`,
+        person_in_charge: actorLabel,
+        ...(!editingEntry ? { recorded_by: actorLabel } : {}),
         notes: notes.trim(),
         ...(includeAttachmentFields
           ? { attachment_url: attachmentUrl, attachment_name: attachmentName }
@@ -1359,9 +1547,7 @@ export default function LedgerSection({
 
       if (editingEntry) {
         await saveLedgerPayloadWithFallback(payload, editingEntry.id);
-        const beforeReceipt = editingEntry.attachment_url
-          ? getAttachmentDisplayLabel(editingEntry.attachment_url, editingEntry.attachment_name)
-          : 'None';
+        const beforeReceipt = prevUrl ? getAttachmentDisplayLabel(prevUrl, prevName) : 'None';
         const afterReceipt = attachmentUrl
           ? getAttachmentDisplayLabel(attachmentUrl, attachmentName)
           : 'None';
@@ -1389,7 +1575,7 @@ export default function LedgerSection({
           profile,
           'Finance',
           entryType === 'IN' ? 'Added Income' : 'Added Expense',
-          `${profile.full_name} (${profile.matric_no}) recorded ${entryType} "${payload.title}" of RM ${num.toFixed(2)} (${entryAccount})`
+          `${actorLabel} recorded ${entryType} "${payload.title}" of RM ${num.toFixed(2)} (${entryAccount})`
         );
         onRefresh(`${entryType === 'IN' ? 'Added Income' : 'Added Expense'}: RM ${formatRM(num)}`);
       }
@@ -1407,7 +1593,7 @@ export default function LedgerSection({
     setEditingCell(null);
     if (!canEdit || row.source !== 'LEDGER' || !row.rawLedger) return;
     const entry = row.rawLedger;
-    const patch: Partial<LedgerEntryItem> = {};
+    const patch: Record<string, unknown> = {};
     const pairs: { field: string; before: unknown; after: unknown }[] = [];
 
     if (field === 'date') {
@@ -1438,31 +1624,22 @@ export default function LedgerSection({
       );
     }
 
-    const nextFull = {
-      entry_type: patch.entry_type ?? entry.entry_type,
-      title: patch.title ?? entry.title,
-      category: patch.category ?? entry.category,
-      event_name: patch.event_name ?? normalizeScopeName(entry.event_name),
-      amount: patch.amount ?? entry.amount,
-      account_type: accountOf(entry.account_type),
-      entry_date: patch.entry_date ?? entry.entry_date,
-      person_in_charge: entry.person_in_charge || `${profile.full_name} (${profile.matric_no})`,
-      notes: entry.notes || '',
-    };
+    if (Object.keys(patch).length === 0) return;
+    const displayTitle = String(patch.title ?? entry.title);
 
     setSheetError(null);
     setBusyRowId(row.uid);
     try {
-      await saveLedgerPayloadWithFallback(nextFull, entry.id);
+      await saveLedgerPayloadWithFallback(patch, entry.id);
       void recordEditHistory({
         actor: profile,
         category: 'Finance',
         table: 'ledger_entries',
         recordId: entry.id,
-        recordTitle: nextFull.title,
+        recordTitle: displayTitle,
         changes: computeFieldChanges(pairs),
       });
-      onRefresh(`Saved "${nextFull.title}"`);
+      onRefresh(`Saved "${displayTitle}"`);
     } catch (err: unknown) {
       const msg = extractSupabaseErrorMessage(err, 'Failed to update transaction.');
       setSheetError(msg);
@@ -1534,29 +1711,16 @@ export default function LedgerSection({
   const handleRowAttachmentUpload = async (row: UnifiedFinanceRow, file: File | null) => {
     if (!file || !canEdit || row.source !== 'LEDGER' || !row.rawLedger) return;
     const entry = row.rawLedger;
+    const prevUrl = entry.attachment_url || entry.receipt_url || '';
+    const prevName = entry.attachment_name || entry.receipt_file_name || '';
     setSheetError(null);
     setUploadingRowId(row.uid);
     try {
       const uploaded = await uploadLedgerAttachment(file);
-      let updateErr: unknown = null;
-      const { error: e1 } = await supabase
-        .from('ledger_entries')
-        .update({ attachment_url: uploaded.url, attachment_name: uploaded.name })
-        .eq('id', entry.id);
-      if (e1) {
-        if (isSchemaColumnError(e1)) {
-          const { error: e2 } = await supabase
-            .from('ledger_entries')
-            .update({ attachment_url: uploaded.url })
-            .eq('id', entry.id);
-          updateErr = e2 || null;
-        } else {
-          updateErr = e1;
-        }
-      }
-      if (updateErr) {
-        throw updateErr;
-      }
+      await saveLedgerPayloadWithFallback(
+        { attachment_url: uploaded.url, attachment_name: uploaded.name },
+        entry.id
+      );
       void recordEditHistory({
         actor: profile,
         category: 'Finance',
@@ -1566,9 +1730,7 @@ export default function LedgerSection({
         changes: computeFieldChanges([
           {
             field: 'Receipt / Proof',
-            before: entry.attachment_url
-              ? getAttachmentDisplayLabel(entry.attachment_url, entry.attachment_name)
-              : 'None',
+            before: prevUrl ? getAttachmentDisplayLabel(prevUrl, prevName) : 'None',
             after: uploaded.name,
           },
         ]),
@@ -1605,28 +1767,15 @@ export default function LedgerSection({
   const handleRowAttachmentRemove = async (row: UnifiedFinanceRow) => {
     if (!canEdit || row.source !== 'LEDGER' || !row.rawLedger) return;
     const entry = row.rawLedger;
+    const prevUrl = entry.attachment_url || entry.receipt_url || '';
+    const prevName = entry.attachment_name || entry.receipt_file_name || '';
     setSheetError(null);
     setUploadingRowId(row.uid);
     try {
-      let updateErr: unknown = null;
-      const { error: e1 } = await supabase
-        .from('ledger_entries')
-        .update({ attachment_url: '', attachment_name: '' })
-        .eq('id', entry.id);
-      if (e1) {
-        if (isSchemaColumnError(e1)) {
-          const { error: e2 } = await supabase
-            .from('ledger_entries')
-            .update({ attachment_url: '' })
-            .eq('id', entry.id);
-          updateErr = e2 || null;
-        } else {
-          updateErr = e1;
-        }
-      }
-      if (updateErr) {
-        throw updateErr;
-      }
+      await saveLedgerPayloadWithFallback(
+        { attachment_url: '', attachment_name: '' },
+        entry.id
+      );
       void recordEditHistory({
         actor: profile,
         category: 'Finance',
@@ -1636,9 +1785,7 @@ export default function LedgerSection({
         changes: computeFieldChanges([
           {
             field: 'Receipt / Proof',
-            before: entry.attachment_url
-              ? getAttachmentDisplayLabel(entry.attachment_url, entry.attachment_name)
-              : 'None',
+            before: prevUrl ? getAttachmentDisplayLabel(prevUrl, prevName) : 'None',
             after: 'None',
           },
         ]),
@@ -1676,6 +1823,7 @@ export default function LedgerSection({
         attachmentUrl = uploaded.url;
         attachmentName = uploaded.name;
       }
+      const actorLabel = `${profile.full_name} (${profile.matric_no})`;
       const payload = {
         entry_type: entryTypeNext,
         title: qaTitle.trim(),
@@ -1684,7 +1832,8 @@ export default function LedgerSection({
         amount: amtNext,
         account_type: qaAccount,
         entry_date: qaDate || todayIso(),
-        person_in_charge: `${profile.full_name} (${profile.matric_no})`,
+        person_in_charge: actorLabel,
+        recorded_by: actorLabel,
         notes: '',
         ...(attachmentUrl ? { attachment_url: attachmentUrl, attachment_name: attachmentName } : {}),
       };
@@ -1693,7 +1842,7 @@ export default function LedgerSection({
         profile,
         'Finance',
         entryTypeNext === 'IN' ? 'Added Income' : 'Added Expense',
-        `${profile.full_name} (${profile.matric_no}) added "${payload.title}" (${entryTypeNext} RM ${amtNext.toFixed(2)} · ${qaAccount})${attachmentName ? ` with proof "${attachmentName}"` : ''}`
+        `${actorLabel} added "${payload.title}" (${entryTypeNext} RM ${amtNext.toFixed(2)} · ${qaAccount})${attachmentName ? ` with proof "${attachmentName}"` : ''}`
       );
       setQaTitle('');
       setQaIn('');
@@ -1779,6 +1928,7 @@ export default function LedgerSection({
 
   const handleConfirmImport = async () => {
     if (!canEdit || importing || importPreviewRows.length === 0) return;
+    setSheetError(null);
     setImporting(true);
     try {
       const pic = `${profile.full_name} (${profile.matric_no})`;
@@ -1792,6 +1942,7 @@ export default function LedgerSection({
           account_type: r.account_type,
           entry_date: r.entry_date,
           person_in_charge: pic,
+          recorded_by: pic,
           notes: r.notes,
         });
       }
@@ -1799,7 +1950,7 @@ export default function LedgerSection({
         profile,
         'Finance',
         'Imported spreadsheet rows',
-        `${profile.full_name} (${profile.matric_no}) imported ${importPreviewRows.length} rows into Finance Sheet`
+        `${pic} imported ${importPreviewRows.length} rows into Finance Sheet`
       );
       const count = importPreviewRows.length;
       setImportPreviewRows([]);
@@ -1807,6 +1958,10 @@ export default function LedgerSection({
       setPasteText('');
       setShowImportModal(false);
       onRefresh(`Imported ${count} row(s) cleanly!`);
+    } catch (err: unknown) {
+      const msg = extractSupabaseErrorMessage(err, 'Failed to import rows.');
+      setSheetError(msg);
+      onRefresh(msg);
     } finally {
       setImporting(false);
     }
@@ -4189,44 +4344,50 @@ export default function LedgerSection({
 
               <div className="space-y-2">
                 <label className="block font-bold text-slate-700">Receipt / Proof (Optional)</label>
-                {editingEntry?.attachment_url && !removeExistingAttachment && !attachmentFile && (
-                  <div className="flex items-center justify-between gap-2 p-2.5 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-900">
-                    <div className="flex items-center gap-2 min-w-0">
-                      <Paperclip className="w-3.5 h-3.5 shrink-0 text-emerald-700" />
-                      <span className="truncate font-semibold">
-                        {getAttachmentDisplayLabel(editingEntry.attachment_url, editingEntry.attachment_name)}
-                      </span>
-                    </div>
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setPreviewTab('primary');
-                          setPreviewAttachment({
-                            title: editingEntry.title,
-                            primaryUrl: editingEntry.attachment_url!,
-                            primaryName: getAttachmentDisplayLabel(
-                              editingEntry.attachment_url,
-                              editingEntry.attachment_name
-                            ),
-                            primaryLabel: 'Receipt / Proof',
-                          });
-                        }}
-                        className="px-2 py-1 rounded bg-white border border-emerald-300 text-emerald-800 font-bold text-[11px] hover:bg-emerald-100 cursor-pointer"
-                      >
-                        View
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setRemoveExistingAttachment(true)}
-                        className="px-2 py-1 rounded bg-rose-50 border border-rose-200 text-rose-700 font-bold text-[11px] hover:bg-rose-100 cursor-pointer"
-                      >
-                        Remove
-                      </button>
-                    </div>
-                  </div>
-                )}
-                {editingEntry?.attachment_url && removeExistingAttachment && !attachmentFile && (
+                {(editingEntry?.attachment_url || editingEntry?.receipt_url) &&
+                  !removeExistingAttachment &&
+                  !attachmentFile && (() => {
+                    const existingUrl = editingEntry.attachment_url || editingEntry.receipt_url || '';
+                    const existingName =
+                      editingEntry.attachment_name || editingEntry.receipt_file_name;
+                    return (
+                      <div className="flex items-center justify-between gap-2 p-2.5 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-900">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <Paperclip className="w-3.5 h-3.5 shrink-0 text-emerald-700" />
+                          <span className="truncate font-semibold">
+                            {getAttachmentDisplayLabel(existingUrl, existingName)}
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setPreviewTab('primary');
+                              setPreviewAttachment({
+                                title: editingEntry.title,
+                                primaryUrl: existingUrl,
+                                primaryName: getAttachmentDisplayLabel(existingUrl, existingName),
+                                primaryLabel: 'Receipt / Proof',
+                              });
+                            }}
+                            className="px-2 py-1 rounded bg-white border border-emerald-300 text-emerald-800 font-bold text-[11px] hover:bg-emerald-100 cursor-pointer"
+                          >
+                            View
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setRemoveExistingAttachment(true)}
+                            className="px-2 py-1 rounded bg-rose-50 border border-rose-200 text-rose-700 font-bold text-[11px] hover:bg-rose-100 cursor-pointer"
+                          >
+                            Remove
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })()}
+                {(editingEntry?.attachment_url || editingEntry?.receipt_url) &&
+                  removeExistingAttachment &&
+                  !attachmentFile && (
                   <div className="flex items-center justify-between gap-2 p-2 rounded-lg bg-amber-50 border border-amber-200 text-amber-800 text-[11px] font-semibold">
                     <span>Existing receipt will be removed when saved.</span>
                     <button
