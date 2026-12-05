@@ -4,8 +4,6 @@
 
 ClubSync is a full-stack club finance and operations web application built to replace fragmented spreadsheets, paper receipts, and unstructured chat approvals with real-time club budget tracking, OCR & AI-assisted receipt claims, transparent two-stage audits, role-protected AI helpdesk guidance, and unified club operations.
 
-> **Live Vercel Demo URL:** `https://utm-club-member-finance-manager-utm.vercel.app/`
-
 ---
 
 ## Key Features
